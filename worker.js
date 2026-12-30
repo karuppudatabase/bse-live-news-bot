@@ -1,19 +1,41 @@
 const BSE_XML_URL = new URL("/data/xml/announcements.xml", "https://www.bseindia.com").href;
 const NSE_RSS_URL = new URL("/content/RSS/Online_announcements.xml", "https://nsearchives.nseindia.com").href;
 
-const HOT_KEYWORDS = [
-  "financial results",
-  "board meeting",
-  "outcome",
-  "bonus",
-  "split",
+// Strict whitelist: ALL selected corporate catalyst keywords
+const ALLOWED_KEYWORDS = [
+  "result",
+  "financial",
   "dividend",
+  "devident",
+  "bonus",
+  "event",
+  "security",
   "order",
+  "contract",
+  "award",
+  "split",
+  "sub-division",
+  "buyback",
   "acquisition",
   "merger",
-  "buyback",
-  "allotment",
-  "ujin",
+];
+
+// Noise phrases blocked even if they contain an allowed word
+const BLOCKED_PHRASES = [
+  "closure of trading window",
+  "trading window",
+  "newspaper publication",
+  "loss of share certificate",
+  "duplicate share",
+  "re-lodgement",
+  "regulation 57",
+  "regulation 60(2)",
+  "non-convertible debenture",
+  "interest payment",
+  "principal payment",
+  "order passed",
+  "clarification regarding disclosure of order",
+  "clarification on price movement",
 ];
 
 function getIstDate() {
@@ -65,6 +87,54 @@ function extractLink(block) {
   if (tagLink) return tagLink;
   const hrefMatch = block.match(/<link[^>]+href=["']([^"']+)["']/i);
   return hrefMatch ? decodeXmlEntities(hrefMatch[1]) : "";
+}
+
+function isEquityFiling(title) {
+  // Block BSE 6-digit debt/NCD scrip codes starting with 9 (e.g. (978258))
+  const scripMatch = title.match(/\((\d{6})\)/);
+  if (scripMatch && scripMatch[1].startsWith("9")) {
+    return false;
+  }
+  return true;
+}
+
+function classifyFiling(title, description) {
+  if (!isEquityFiling(title)) {
+    return { allowed: false, reason: "debt_scrip" };
+  }
+
+  const text = `${title} ${description}`.toLowerCase();
+
+  // 1. Block routine noise & tax/penalty "order passed" notices first
+  if (BLOCKED_PHRASES.some((phrase) => text.includes(phrase))) {
+    return { allowed: false, reason: "blocked_noise" };
+  }
+
+  // 2. Check strict allowed keywords
+  const matchedKeywords = ALLOWED_KEYWORDS.filter((kw) => text.includes(kw));
+  if (matchedKeywords.length === 0) {
+    return { allowed: false, reason: "no_allowed_keyword" };
+  }
+
+  // 3. Assign clear category badge based on matched catalyst
+  let badge = "📅 CORPORATE EVENT";
+  if (text.includes("result") || text.includes("financial")) {
+    badge = "📊 FINANCIAL RESULTS";
+  } else if (text.includes("dividend") || text.includes("devident")) {
+    badge = "💰 DIVIDEND UPDATE";
+  } else if (text.includes("bonus") || text.includes("split") || text.includes("sub-division")) {
+    badge = "🎁 BONUS / STOCK SPLIT";
+  } else if (text.includes("buyback")) {
+    badge = "🔄 SHARE BUYBACK";
+  } else if (text.includes("order") || text.includes("contract") || text.includes("award")) {
+    badge = "🏆 ORDER / CONTRACT WIN";
+  } else if (text.includes("acquisition") || text.includes("merger")) {
+    badge = "🤝 ACQUISITION / MERGER";
+  } else if (text.includes("security")) {
+    badge = "🔐 SECURITY / CAPITAL UPDATE";
+  }
+
+  return { allowed: true, badge, matchedKeywords };
 }
 
 async function fetchXmlFeed(url, sourceLabel, referer) {
@@ -166,6 +236,7 @@ async function processAnnouncements(env, { seedOnly = false, bypassTimeGuard = f
   const seenIds = new Set(savedRaw ? JSON.parse(savedRaw) : []);
   let hasNewItems = false;
   let alertsSent = 0;
+  let filteredOut = 0;
 
   const feed = await fetchAllFeeds();
   const maxAlertsPerRun = Math.max(1, Math.floor(42 / Math.max(1, targets.length)));
@@ -176,14 +247,16 @@ async function processAnnouncements(env, { seedOnly = false, bypassTimeGuard = f
     seenIds.add(item.guid);
     hasNewItems = true;
 
+    const check = classifyFiling(item.title, item.description);
+    if (!check.allowed) {
+      filteredOut++;
+      continue;
+    }
+
     if (seedOnly || alertsSent >= maxAlertsPerRun) continue;
 
-    const combinedText = `${item.title} ${item.description}`.toLowerCase();
-    const isHot = HOT_KEYWORDS.some((kw) => combinedText.includes(kw));
-    const badge = isHot ? `🔥 HOT ${item.source} FILING` : `📢 ${item.source} FILING`;
-
     const msg =
-      `<b>${badge}</b>\n` +
+      `<b>${check.badge} (${item.source})</b>\n` +
       `🏢 <b>${item.title}</b>\n` +
       (item.pubDate ? `🕒 ${item.pubDate}\n\n` : "\n") +
       (item.description ? `📝 ${item.description.slice(0, 500)}\n\n` : "") +
@@ -208,6 +281,7 @@ async function processAnnouncements(env, { seedOnly = false, bypassTimeGuard = f
     telegramDestinations: targets.length,
     seededSilently: seedOnly,
     fetchedTotal: feed.items.length,
+    filteredOutNoise: filteredOut,
     newAlertsSent: alertsSent,
     totalTrackedToday: seenIds.size,
   };
@@ -224,15 +298,18 @@ export default {
 
     if (url.pathname === "/debug") {
       const feed = await fetchAllFeeds();
+      const sampleClassified = feed.items.slice(0, 5).map((item) => ({
+        title: item.title,
+        ...classifyFiling(item.title, item.description),
+      }));
       return Response.json({
         activeSource: feed.activeSource,
         itemsParsed: feed.items.length,
-        sampleItem: feed.items[0] || null,
+        allowedKeywords: ALLOWED_KEYWORDS,
+        sampleClassified,
         hasToken: Boolean(env.TELEGRAM_BOT_TOKEN),
         hasChatId: Boolean(env.TELEGRAM_CHAT_ID),
         telegramDestinationsConfigured: targets.length,
-        bseDebug: feed.bseDebug,
-        nseDebug: feed.nseDebug || null,
       });
     }
 
@@ -246,6 +323,7 @@ export default {
         status: "ok",
         windowIST: "08:00 AM - 09:00 PM IST (Every day)",
         currentIST: istNow.toISOString().replace("T", " ").slice(0, 19),
+        allowedKeywords: ALLOWED_KEYWORDS,
         hasToken: Boolean(env.TELEGRAM_BOT_TOKEN),
         hasChatId: Boolean(env.TELEGRAM_CHAT_ID),
         telegramDestinationsConfigured: targets.length,
@@ -264,7 +342,7 @@ export default {
     }
 
     return new Response(
-      "BSE/NSE Live News Telegram Worker is active.\nEndpoints: /status | /seed | /run | /debug",
+      `BSE/NSE Filtered News Telegram Worker is active.\nAllowed: ${ALLOWED_KEYWORDS.join(", ")}\nEndpoints: /status | /seed | /run | /debug`,
       { status: 200, headers: { "Content-Type": "text/plain" } }
     );
   },
