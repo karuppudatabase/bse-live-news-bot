@@ -1,5 +1,9 @@
 const BSE_XML_URL = new URL("/data/xml/announcements.xml", "https://www.bseindia.com").href;
 const NSE_RSS_URL = new URL("/content/RSS/Online_announcements.xml", "https://nsearchives.nseindia.com").href;
+const NSE_GNEWS_RSS_URL = new URL(
+  "/rss/search?q=site:nseindia.com+corporate+announcements+OR+financial+results+OR+dividend&hl=en-IN&gl=IN&ceid=IN:en",
+  "https://news.google.com"
+).href;
 
 // Strict whitelist: ALL selected corporate catalyst keywords
 const ALLOWED_KEYWORDS = [
@@ -28,7 +32,6 @@ const BLOCKED_SCRIPS = [
 ];
 
 // Restricted / Surveillance / SME / Z-group suffixes to block (NSE & BSE)
-// -BE (Trade-for-Trade), -BZ (Z-group / non-compliant), -SM / -ST (SME), -IT (Inter-market), -Z (BSE Z-group)
 const BLOCKED_SERIES_REGEX = /-(BE|BZ|BL|BT|SM|ST|SZ|IT|Z)\b/i;
 
 // Noise & insolvency phrases blocked even if they contain an allowed word
@@ -92,6 +95,8 @@ function decodeXmlEntities(str) {
     .replace(/&gt;/g, ">")
     .replace(/&quot;/g, '"')
     .replace(/&#39;/g, "'")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
     .trim();
 }
 
@@ -112,17 +117,14 @@ function isTradableEquity(title, description) {
   const upperTitle = title.toUpperCase();
   const upperCombined = `${title} ${description}`.toUpperCase();
 
-  // 1. Block explicitly blacklisted/suspended scrips (e.g., Future Consumer)
   if (BLOCKED_SCRIPS.some((s) => upperTitle.includes(s))) {
     return { valid: false, reason: "blocked_scrip" };
   }
 
-  // 2. Block restricted/SME/surveillance series (-BE, -BZ, -SM, -ST, -Z, etc.)
   if (BLOCKED_SERIES_REGEX.test(upperCombined)) {
     return { valid: false, reason: "blocked_series_BE_SM_BZ" };
   }
 
-  // 3. Block BSE 6-digit debt/NCD scrip codes starting with 9 (e.g. (978258))
   const scripMatch = title.match(/\((\d{6})\)/);
   if (scripMatch && scripMatch[1].startsWith("9")) {
     return { valid: false, reason: "debt_scrip" };
@@ -139,18 +141,15 @@ function classifyFiling(title, description) {
 
   const text = `${title} ${description}`.toLowerCase();
 
-  // 1. Block routine noise, tax/penalty notices, & NCLT insolvency/CIRP filings
   if (BLOCKED_PHRASES.some((phrase) => text.includes(phrase))) {
     return { allowed: false, reason: "blocked_noise_or_insolvency" };
   }
 
-  // 2. Check strict allowed keywords
   const matchedKeywords = ALLOWED_KEYWORDS.filter((kw) => text.includes(kw));
   if (matchedKeywords.length === 0) {
     return { allowed: false, reason: "no_allowed_keyword" };
   }
 
-  // 3. Assign clear category badge based on matched catalyst
   let badge = "📅 CORPORATE EVENT";
   if (text.includes("result") || text.includes("financial")) {
     badge = "📊 FINANCIAL RESULTS";
@@ -173,19 +172,20 @@ function classifyFiling(title, description) {
 
 async function fetchXmlFeed(url, sourceLabel, referer) {
   try {
-    const resp = await fetch(`${url}?t=${Date.now()}`, {
+    const separator = url.includes("?") ? "&" : "?";
+    const resp = await fetch(`${url}${separator}_t=${Date.now()}`, {
       headers: {
         "User-Agent":
           "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         Accept: "application/xml, text/xml, application/rss+xml, */*",
         "Accept-Language": "en-US,en;q=0.9",
-        Referer: referer,
+        ...(referer ? { Referer: referer } : {}),
       },
     });
 
     const rawText = await resp.text();
     if (!resp.ok) {
-      return { source: sourceLabel, ok: false, status: resp.status, snippet: rawText.slice(0, 200), items: [] };
+      return { source: sourceLabel, ok: false, status: resp.status, snippet: rawText.slice(0, 180), items: [] };
     }
 
     const blocks =
@@ -203,25 +203,51 @@ async function fetchXmlFeed(url, sourceLabel, referer) {
       return { source: sourceLabel, guid, title, link, description, pubDate };
     });
 
-    return { source: sourceLabel, ok: true, status: resp.status, snippet: rawText.slice(0, 200), items };
+    return { source: sourceLabel, ok: true, status: resp.status, snippet: rawText.slice(0, 180), items };
   } catch (err) {
     return { source: sourceLabel, ok: false, status: 0, snippet: String(err), items: [] };
   }
 }
 
 async function fetchAllFeeds() {
-  const bse = await fetchXmlFeed(BSE_XML_URL, "BSE", "https://www.bseindia.com/");
-  if (bse.items.length > 0) {
-    return { activeSource: "BSE", status: bse.status, items: bse.items, bseDebug: bse };
+  // Fetch BSE and NSE in parallel
+  const [bse, nse] = await Promise.all([
+    fetchXmlFeed(BSE_XML_URL, "BSE", "https://www.bseindia.com/"),
+    fetchXmlFeed(NSE_RSS_URL, "NSE", "https://www.nseindia.com/"),
+  ]);
+
+  let nseFallback = null;
+  let nseItems = nse.items;
+
+  // If direct NSE RSS is blocked (e.g., HTTP 403 WAF on Cloudflare IP), use Google News NSE RSS fallback
+  if (nseItems.length === 0) {
+    nseFallback = await fetchXmlFeed(NSE_GNEWS_RSS_URL, "NSE-WEB", null);
+    nseItems = nseFallback.items;
   }
 
-  const nse = await fetchXmlFeed(NSE_RSS_URL, "NSE", "https://www.nseindia.com/");
+  // Deduplicate cross-listed filings by normalized company/title prefix so the same news isn't sent twice
+  const combinedItems = [];
+  const seenTitleKeys = new Set();
+
+  for (const item of [...bse.items, ...nseItems]) {
+    const normKey = item.title.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 45);
+    if (normKey && seenTitleKeys.has(normKey)) continue;
+    if (normKey) seenTitleKeys.add(normKey);
+    combinedItems.push(item);
+  }
+
+  const activeSources = [];
+  if (bse.items.length > 0) activeSources.push("BSE");
+  if (nse.items.length > 0) activeSources.push("NSE");
+  else if (nseFallback && nseFallback.items.length > 0) activeSources.push("NSE-WEB");
+
   return {
-    activeSource: nse.items.length > 0 ? "NSE" : "NONE",
-    status: nse.status || bse.status,
-    items: nse.items,
-    bseDebug: { status: bse.status, snippet: bse.snippet },
-    nseDebug: { status: nse.status, snippet: nse.snippet },
+    activeSource: activeSources.length > 0 ? activeSources.join("+") : "NONE",
+    status: bse.status || nse.status,
+    items: combinedItems,
+    bseDebug: { status: bse.status, count: bse.items.length },
+    nseDebug: { status: nse.status, count: nse.items.length, snippet: nse.snippet },
+    nseFallbackDebug: nseFallback ? { status: nseFallback.status, count: nseFallback.items.length } : null,
   };
 }
 
@@ -273,7 +299,7 @@ async function processAnnouncements(env, { seedOnly = false, bypassTimeGuard = f
   let filteredOut = 0;
 
   const feed = await fetchAllFeeds();
-  const maxAlertsPerRun = Math.max(1, Math.floor(42 / Math.max(1, targets.length)));
+  const maxAlertsPerRun = Math.max(1, Math.floor(40 / Math.max(1, targets.length)));
 
   for (const item of feed.items.reverse()) {
     if (!item.guid || seenIds.has(item.guid)) continue;
@@ -332,16 +358,17 @@ export default {
 
     if (url.pathname === "/debug") {
       const feed = await fetchAllFeeds();
-      const sampleClassified = feed.items.slice(0, 5).map((item) => ({
+      const sampleClassified = feed.items.slice(0, 6).map((item) => ({
+        source: item.source,
         title: item.title,
         ...classifyFiling(item.title, item.description),
       }));
       return Response.json({
         activeSource: feed.activeSource,
         itemsParsed: feed.items.length,
-        allowedKeywords: ALLOWED_KEYWORDS,
-        blockedScrips: BLOCKED_SCRIPS,
-        blockedSeriesPattern: BLOCKED_SERIES_REGEX.toString(),
+        bseDebug: feed.bseDebug,
+        nseDebug: feed.nseDebug,
+        nseFallbackDebug: feed.nseFallbackDebug,
         sampleClassified,
         hasToken: Boolean(env.TELEGRAM_BOT_TOKEN),
         hasChatId: Boolean(env.TELEGRAM_CHAT_ID),
