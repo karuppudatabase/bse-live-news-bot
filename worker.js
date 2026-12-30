@@ -1,5 +1,6 @@
 const BSE_XML_URL = new URL("/data/xml/announcements.xml", "https://www.bseindia.com").href;
 const NSE_RSS_URL = new URL("/content/RSS/Online_announcements.xml", "https://nsearchives.nseindia.com").href;
+const NSE_EQUITY_CSV_URL = new URL("/content/equities/EQUITY_L.csv", "https://nsearchives.nseindia.com").href;
 const NSE_GNEWS_RSS_URL = new URL(
   "/rss/search?q=site:nseindia.com+corporate+announcements+OR+financial+results+OR+dividend&hl=en-IN&gl=IN&ceid=IN:en",
   "https://news.google.com"
@@ -24,14 +25,16 @@ const ALLOWED_KEYWORDS = [
   "merger",
 ];
 
-// Specific suspended or blacklisted scrips/symbols to always ignore
+// Specific suspended or SME scrips/symbols to always ignore
 const BLOCKED_SCRIPS = [
   "533400",
   "FCONSUMER",
   "FUTURE CONSUMER",
+  "DYNAMIC",
+  "DYNAMIC SERVICES",
 ];
 
-// Restricted / Surveillance / SME / Z-group suffixes to block (NSE & BSE)
+// Restricted / Surveillance / SME / Z-group suffixes to block if present in text
 const BLOCKED_SERIES_REGEX = /-(BE|BZ|BL|BT|SM|ST|SZ|IT|Z)\b/i;
 
 // Noise & insolvency phrases blocked even if they contain an allowed word
@@ -87,6 +90,109 @@ function getTelegramTargets(env) {
   return targets;
 }
 
+function normalizeCompanyName(raw) {
+  return (raw || "")
+    .toLowerCase()
+    .replace(/\(\d{6}\)/g, " ")
+    .replace(/\b(limited|ltd|private|pvt|india|the|and|&)\b/g, " ")
+    .replace(/[^a-z0-9]/g, "")
+    .trim();
+}
+
+function parseCsvLine(line) {
+  const cols = [];
+  let cur = "";
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+    } else if (ch === "," && !inQuotes) {
+      cols.push(cur.trim());
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  cols.push(cur.trim());
+  return cols;
+}
+
+// Fetch & cache NSE EQUITY_L.csv once per day so ONLY active SERIES === "EQ" mainboard stocks pass
+async function getActiveEqSeriesMap(env, todayStr) {
+  const kvKey = `nse_eq_master_${todayStr}`;
+  const cachedRaw = await env.NEWS_KV.get(kvKey);
+  if (cachedRaw) {
+    const parsed = JSON.parse(cachedRaw);
+    return {
+      loaded: true,
+      fromCache: true,
+      eqCount: parsed.eq.length,
+      nonEqCount: parsed.nonEq.length,
+      eqSet: new Set(parsed.eq),
+      nonEqSet: new Set(parsed.nonEq),
+    };
+  }
+
+  try {
+    const resp = await fetch(`${NSE_EQUITY_CSV_URL}?_t=${Date.now()}`, {
+      headers: {
+        "User-Agent":
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        Accept: "text/csv,text/plain,*/*",
+        Referer: "https://www.nseindia.com/",
+      },
+    });
+
+    if (!resp.ok) {
+      return { loaded: false, fromCache: false, eqCount: 0, nonEqCount: 0, eqSet: new Set(), nonEqSet: new Set() };
+    }
+
+    const csvText = await resp.text();
+    const lines = csvText.split(/\r?\n/).filter(Boolean);
+    if (lines.length < 10) {
+      return { loaded: false, fromCache: false, eqCount: 0, nonEqCount: 0, eqSet: new Set(), nonEqSet: new Set() };
+    }
+
+    const headers = parseCsvLine(lines[0]).map((h) => h.toUpperCase());
+    const nameIdx = headers.findIndex((h) => h.includes("NAME OF COMPANY"));
+    const seriesIdx = headers.findIndex((h) => h === "SERIES");
+
+    const eqList = [];
+    const nonEqList = [];
+
+    for (let i = 1; i < lines.length; i++) {
+      const cols = parseCsvLine(lines[i]);
+      const compName = cols[nameIdx >= 0 ? nameIdx : 1] || "";
+      const series = (cols[seriesIdx >= 0 ? seriesIdx : 2] || "").toUpperCase();
+      const norm = normalizeCompanyName(compName);
+      if (!norm) continue;
+
+      if (series === "EQ") {
+        eqList.push(norm);
+      } else {
+        nonEqList.push(norm);
+      }
+    }
+
+    // Store once per day (1 KV write/day)
+    await env.NEWS_KV.put(kvKey, JSON.stringify({ eq: eqList, nonEq: nonEqList }), {
+      expirationTtl: 172800,
+    });
+
+    return {
+      loaded: true,
+      fromCache: false,
+      eqCount: eqList.length,
+      nonEqCount: nonEqList.length,
+      eqSet: new Set(eqList),
+      nonEqSet: new Set(nonEqList),
+    };
+  } catch (e) {
+    return { loaded: false, fromCache: false, eqCount: 0, nonEqCount: 0, eqSet: new Set(), nonEqSet: new Set() };
+  }
+}
+
 function decodeXmlEntities(str) {
   return (str || "")
     .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
@@ -113,28 +219,49 @@ function extractLink(block) {
   return hrefMatch ? decodeXmlEntities(hrefMatch[1]) : "";
 }
 
-function isTradableEquity(title, description) {
+function isTradableEquity(title, description, source, eqMaster) {
   const upperTitle = title.toUpperCase();
   const upperCombined = `${title} ${description}`.toUpperCase();
 
+  // 1. Block explicitly blacklisted/suspended/SME scrips
   if (BLOCKED_SCRIPS.some((s) => upperTitle.includes(s))) {
     return { valid: false, reason: "blocked_scrip" };
   }
 
+  // 2. Block explicit restricted/SME suffixes (-BE, -BZ, -SM, -ST, -Z, etc.)
   if (BLOCKED_SERIES_REGEX.test(upperCombined)) {
-    return { valid: false, reason: "blocked_series_BE_SM_BZ" };
+    return { valid: false, reason: "blocked_series_suffix" };
   }
 
+  // 3. Block BSE 6-digit debt/NCD scrip codes starting with 9 (e.g. (978258))
   const scripMatch = title.match(/\((\d{6})\)/);
   if (scripMatch && scripMatch[1].startsWith("9")) {
     return { valid: false, reason: "debt_scrip" };
   }
 
+  // 4. Verify against NSE EQUITY_L.csv master list (blocks -BE, -BZ, -SM, -ST, & suspended NSE stocks)
+  if (eqMaster && eqMaster.loaded) {
+    const cleanCompanyPart = title.split(" - ")[0].split(" | ")[0];
+    const normCompany = normalizeCompanyName(cleanCompanyPart);
+
+    if (normCompany) {
+      // Explicitly listed as BE/BZ/SM/ST in NSE master -> block immediately
+      if (eqMaster.nonEqSet.has(normCompany) && !eqMaster.eqSet.has(normCompany)) {
+        return { valid: false, reason: "nse_non_eq_series_BE_BZ_SM" };
+      }
+
+      // For NSE filings, require the company to be in the active EQ series set (blocks suspended/SME-only NSE stocks)
+      if ((source === "NSE" || source === "NSE-WEB") && !eqMaster.eqSet.has(normCompany)) {
+        return { valid: false, reason: "not_active_nse_EQ_series" };
+      }
+    }
+  }
+
   return { valid: true };
 }
 
-function classifyFiling(title, description) {
-  const equityCheck = isTradableEquity(title, description);
+function classifyFiling(title, description, source = "BSE", eqMaster = null) {
+  const equityCheck = isTradableEquity(title, description, source, eqMaster);
   if (!equityCheck.valid) {
     return { allowed: false, reason: equityCheck.reason };
   }
@@ -210,7 +337,6 @@ async function fetchXmlFeed(url, sourceLabel, referer) {
 }
 
 async function fetchAllFeeds() {
-  // Fetch BSE and NSE in parallel
   const [bse, nse] = await Promise.all([
     fetchXmlFeed(BSE_XML_URL, "BSE", "https://www.bseindia.com/"),
     fetchXmlFeed(NSE_RSS_URL, "NSE", "https://www.nseindia.com/"),
@@ -219,18 +345,16 @@ async function fetchAllFeeds() {
   let nseFallback = null;
   let nseItems = nse.items;
 
-  // If direct NSE RSS is blocked (e.g., HTTP 403 WAF on Cloudflare IP), use Google News NSE RSS fallback
   if (nseItems.length === 0) {
     nseFallback = await fetchXmlFeed(NSE_GNEWS_RSS_URL, "NSE-WEB", null);
     nseItems = nseFallback.items;
   }
 
-  // Deduplicate cross-listed filings by normalized company/title prefix so the same news isn't sent twice
   const combinedItems = [];
   const seenTitleKeys = new Set();
 
   for (const item of [...bse.items, ...nseItems]) {
-    const normKey = item.title.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 45);
+    const normKey = normalizeCompanyName(item.title).slice(0, 35);
     if (normKey && seenTitleKeys.has(normKey)) continue;
     if (normKey) seenTitleKeys.add(normKey);
     combinedItems.push(item);
@@ -246,7 +370,7 @@ async function fetchAllFeeds() {
     status: bse.status || nse.status,
     items: combinedItems,
     bseDebug: { status: bse.status, count: bse.items.length },
-    nseDebug: { status: nse.status, count: nse.items.length, snippet: nse.snippet },
+    nseDebug: { status: nse.status, count: nse.items.length },
     nseFallbackDebug: nseFallback ? { status: nseFallback.status, count: nseFallback.items.length } : null,
   };
 }
@@ -292,13 +416,17 @@ async function processAnnouncements(env, { seedOnly = false, bypassTimeGuard = f
   const todayStr = istNow.toISOString().slice(0, 10).replace(/-/g, "");
   const kvKey = `seen_filings_${todayStr}`;
 
-  const savedRaw = await env.NEWS_KV.get(kvKey);
+  const [savedRaw, eqMaster, feed] = await Promise.all([
+    env.NEWS_KV.get(kvKey),
+    getActiveEqSeriesMap(env, todayStr),
+    fetchAllFeeds(),
+  ]);
+
   const seenIds = new Set(savedRaw ? JSON.parse(savedRaw) : []);
   let hasNewItems = false;
   let alertsSent = 0;
   let filteredOut = 0;
 
-  const feed = await fetchAllFeeds();
   const maxAlertsPerRun = Math.max(1, Math.floor(40 / Math.max(1, targets.length)));
 
   for (const item of feed.items.reverse()) {
@@ -307,7 +435,7 @@ async function processAnnouncements(env, { seedOnly = false, bypassTimeGuard = f
     seenIds.add(item.guid);
     hasNewItems = true;
 
-    const check = classifyFiling(item.title, item.description);
+    const check = classifyFiling(item.title, item.description, item.source, eqMaster);
     if (!check.allowed) {
       filteredOut++;
       continue;
@@ -335,7 +463,8 @@ async function processAnnouncements(env, { seedOnly = false, bypassTimeGuard = f
   return {
     status: "executed",
     activeSource: feed.activeSource,
-    httpStatus: feed.status,
+    eqMasterLoaded: eqMaster.loaded,
+    activeEqStocksCount: eqMaster.eqCount,
     dateIST: todayStr,
     timeIST: istNow.toISOString().slice(11, 19),
     telegramDestinations: targets.length,
@@ -355,20 +484,27 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const targets = getTelegramTargets(env);
+    const istNow = getIstDate();
+    const todayStr = istNow.toISOString().slice(0, 10).replace(/-/g, "");
 
     if (url.pathname === "/debug") {
-      const feed = await fetchAllFeeds();
+      const [eqMaster, feed] = await Promise.all([
+        getActiveEqSeriesMap(env, todayStr),
+        fetchAllFeeds(),
+      ]);
       const sampleClassified = feed.items.slice(0, 6).map((item) => ({
         source: item.source,
         title: item.title,
-        ...classifyFiling(item.title, item.description),
+        ...classifyFiling(item.title, item.description, item.source, eqMaster),
       }));
       return Response.json({
         activeSource: feed.activeSource,
         itemsParsed: feed.items.length,
+        eqMasterLoaded: eqMaster.loaded,
+        activeEqStocksCount: eqMaster.eqCount,
+        blockedNonEqStocksCount: eqMaster.nonEqCount,
         bseDebug: feed.bseDebug,
         nseDebug: feed.nseDebug,
-        nseFallbackDebug: feed.nseFallbackDebug,
         sampleClassified,
         hasToken: Boolean(env.TELEGRAM_BOT_TOKEN),
         hasChatId: Boolean(env.TELEGRAM_CHAT_ID),
@@ -377,8 +513,6 @@ export default {
     }
 
     if (url.pathname === "/status") {
-      const istNow = getIstDate();
-      const todayStr = istNow.toISOString().slice(0, 10).replace(/-/g, "");
       const savedRaw = await env.NEWS_KV.get(`seen_filings_${todayStr}`);
       const seenCount = savedRaw ? JSON.parse(savedRaw).length : 0;
 
@@ -407,7 +541,7 @@ export default {
     }
 
     return new Response(
-      `BSE/NSE Filtered News Telegram Worker is active.\nAllowed: ${ALLOWED_KEYWORDS.join(", ")}\nBlocked Series: -BE, -BZ, -BL, -BT, -SM, -ST, -SZ, -IT, -Z\nEndpoints: /status | /seed | /run | /debug`,
+      `BSE/NSE Filtered News Telegram Worker is active.\nAllowed: ${ALLOWED_KEYWORDS.join(", ")}\nSeries Filter: Active NSE EQ Series Only (Blocks -SM, -BE, -BZ, -ST, -Z & Suspended)\nEndpoints: /status | /seed | /run | /debug`,
       { status: 200, headers: { "Content-Type": "text/plain" } }
     );
   },
