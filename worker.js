@@ -14,15 +14,9 @@ const ALLOWED_KEYWORDS = [
   "devident",
   "bonus",
   "event",
-  "security",
-  "order",
-  "contract",
-  "award",
   "split",
-  "sub-division",
-  "buyback",
-  "acquisition",
-  "merger",
+  "announcement",
+  "exchange filing",
 ];
 
 // Specific suspended or SME scrips/symbols to always ignore
