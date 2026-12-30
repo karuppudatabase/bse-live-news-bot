@@ -8,14 +8,14 @@ const NSE_GNEWS_RSS_URL = new URL(
 
 // Strict whitelist: ALL selected corporate catalyst keywords
 const ALLOWED_KEYWORDS = [
-  "result",
+  "result","results",
   "financial",
   "dividend",
   "devident",
   "bonus",
-  "event",
+  "event","events",
   "split",
-  "announcement",
+  "announcement","report","revenue","profit",
 
 ];
 
@@ -55,6 +55,7 @@ const BLOCKED_PHRASES = [
   "insolvency and bankruptcy",
   "ibbi",
   "liquidation",
+  "debt","price"
 ];
 
 function getIstDate() {
