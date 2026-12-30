@@ -20,7 +20,18 @@ const ALLOWED_KEYWORDS = [
   "merger",
 ];
 
-// Noise phrases blocked even if they contain an allowed word
+// Specific suspended or blacklisted scrips/symbols to always ignore
+const BLOCKED_SCRIPS = [
+  "533400",
+  "FCONSUMER",
+  "FUTURE CONSUMER",
+];
+
+// Restricted / Surveillance / SME / Z-group suffixes to block (NSE & BSE)
+// -BE (Trade-for-Trade), -BZ (Z-group / non-compliant), -SM / -ST (SME), -IT (Inter-market), -Z (BSE Z-group)
+const BLOCKED_SERIES_REGEX = /-(BE|BZ|BL|BT|SM|ST|SZ|IT|Z)\b/i;
+
+// Noise & insolvency phrases blocked even if they contain an allowed word
 const BLOCKED_PHRASES = [
   "closure of trading window",
   "trading window",
@@ -36,6 +47,14 @@ const BLOCKED_PHRASES = [
   "order passed",
   "clarification regarding disclosure of order",
   "clarification on price movement",
+  // Suspended / NCLT insolvency (CIRP) filings
+  "corporate insolvency",
+  "cirp",
+  "resolution professional",
+  "committee of creditors",
+  "insolvency and bankruptcy",
+  "ibbi",
+  "liquidation",
 ];
 
 function getIstDate() {
@@ -89,25 +108,40 @@ function extractLink(block) {
   return hrefMatch ? decodeXmlEntities(hrefMatch[1]) : "";
 }
 
-function isEquityFiling(title) {
-  // Block BSE 6-digit debt/NCD scrip codes starting with 9 (e.g. (978258))
+function isTradableEquity(title, description) {
+  const upperTitle = title.toUpperCase();
+  const upperCombined = `${title} ${description}`.toUpperCase();
+
+  // 1. Block explicitly blacklisted/suspended scrips (e.g., Future Consumer)
+  if (BLOCKED_SCRIPS.some((s) => upperTitle.includes(s))) {
+    return { valid: false, reason: "blocked_scrip" };
+  }
+
+  // 2. Block restricted/SME/surveillance series (-BE, -BZ, -SM, -ST, -Z, etc.)
+  if (BLOCKED_SERIES_REGEX.test(upperCombined)) {
+    return { valid: false, reason: "blocked_series_BE_SM_BZ" };
+  }
+
+  // 3. Block BSE 6-digit debt/NCD scrip codes starting with 9 (e.g. (978258))
   const scripMatch = title.match(/\((\d{6})\)/);
   if (scripMatch && scripMatch[1].startsWith("9")) {
-    return false;
+    return { valid: false, reason: "debt_scrip" };
   }
-  return true;
+
+  return { valid: true };
 }
 
 function classifyFiling(title, description) {
-  if (!isEquityFiling(title)) {
-    return { allowed: false, reason: "debt_scrip" };
+  const equityCheck = isTradableEquity(title, description);
+  if (!equityCheck.valid) {
+    return { allowed: false, reason: equityCheck.reason };
   }
 
   const text = `${title} ${description}`.toLowerCase();
 
-  // 1. Block routine noise & tax/penalty "order passed" notices first
+  // 1. Block routine noise, tax/penalty notices, & NCLT insolvency/CIRP filings
   if (BLOCKED_PHRASES.some((phrase) => text.includes(phrase))) {
-    return { allowed: false, reason: "blocked_noise" };
+    return { allowed: false, reason: "blocked_noise_or_insolvency" };
   }
 
   // 2. Check strict allowed keywords
@@ -306,6 +340,8 @@ export default {
         activeSource: feed.activeSource,
         itemsParsed: feed.items.length,
         allowedKeywords: ALLOWED_KEYWORDS,
+        blockedScrips: BLOCKED_SCRIPS,
+        blockedSeriesPattern: BLOCKED_SERIES_REGEX.toString(),
         sampleClassified,
         hasToken: Boolean(env.TELEGRAM_BOT_TOKEN),
         hasChatId: Boolean(env.TELEGRAM_CHAT_ID),
@@ -324,6 +360,8 @@ export default {
         windowIST: "08:00 AM - 09:00 PM IST (Every day)",
         currentIST: istNow.toISOString().replace("T", " ").slice(0, 19),
         allowedKeywords: ALLOWED_KEYWORDS,
+        blockedScrips: BLOCKED_SCRIPS,
+        blockedSeriesPattern: BLOCKED_SERIES_REGEX.toString(),
         hasToken: Boolean(env.TELEGRAM_BOT_TOKEN),
         hasChatId: Boolean(env.TELEGRAM_CHAT_ID),
         telegramDestinationsConfigured: targets.length,
@@ -342,7 +380,7 @@ export default {
     }
 
     return new Response(
-      `BSE/NSE Filtered News Telegram Worker is active.\nAllowed: ${ALLOWED_KEYWORDS.join(", ")}\nEndpoints: /status | /seed | /run | /debug`,
+      `BSE/NSE Filtered News Telegram Worker is active.\nAllowed: ${ALLOWED_KEYWORDS.join(", ")}\nBlocked Series: -BE, -BZ, -BL, -BT, -SM, -ST, -SZ, -IT, -Z\nEndpoints: /status | /seed | /run | /debug`,
       { status: 200, headers: { "Content-Type": "text/plain" } }
     );
   },
