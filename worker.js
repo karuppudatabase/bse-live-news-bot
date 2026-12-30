@@ -1,5 +1,5 @@
-const BSE_XML_URL = "https://bseindia.com";
-const NSE_RSS_URL = "https://nseindia.com";
+const BSE_XML_URL = new URL("/data/xml/announcements.xml", "https://www.bseindia.com").href;
+const NSE_RSS_URL = new URL("/content/RSS/Online_announcements.xml", "https://nsearchives.nseindia.com").href;
 
 const HOT_KEYWORDS = [
   "financial results",
@@ -32,7 +32,7 @@ function getTelegramTargets(env) {
     }
   }
   if (env.TELEGRAM_BOT_TOKEN_2 && env.TELEGRAM_CHAT_ID_2) {
-    const ids2 = String(env.TELEGRAM_BOT_TOKEN_2)
+    const ids2 = String(env.TELEGRAM_CHAT_ID_2)
       .split(",")
       .map((id) => id.trim())
       .filter(Boolean);
@@ -106,13 +106,12 @@ async function fetchXmlFeed(url, sourceLabel, referer) {
 }
 
 async function fetchAllFeeds() {
-  const bse = await fetchXmlFeed(BSE_XML_URL, "BSE", "https://bseindia.com");
+  const bse = await fetchXmlFeed(BSE_XML_URL, "BSE", "https://www.bseindia.com/");
   if (bse.items.length > 0) {
     return { activeSource: "BSE", status: bse.status, items: bse.items, bseDebug: bse };
   }
 
-  // Fallback to NSE Archives RSS feed if BSE XML returns 0 items
-  const nse = await fetchXmlFeed(NSE_RSS_URL, "NSE", "https://nseindia.com");
+  const nse = await fetchXmlFeed(NSE_RSS_URL, "NSE", "https://www.nseindia.com/");
   return {
     activeSource: nse.items.length > 0 ? "NSE" : "NONE",
     status: nse.status || bse.status,
@@ -125,7 +124,8 @@ async function fetchAllFeeds() {
 async function sendTelegramToAll(targets, text) {
   let sentCount = 0;
   for (const { token, chatId } of targets) {
-    const resp = await fetch(`https://telegram.org{token}/sendMessage`, {
+    const tgUrl = new URL(`/bot${token}/sendMessage`, "https://api.telegram.org").href;
+    const resp = await fetch(tgUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -151,7 +151,12 @@ async function processAnnouncements(env, { seedOnly = false, bypassTimeGuard = f
 
   const targets = getTelegramTargets(env);
   if (targets.length === 0 && !seedOnly) {
-    return { skipped: true, reason: "No Telegram targets configured" };
+    return {
+      skipped: true,
+      reason: "No Telegram targets configured",
+      hasToken: Boolean(env.TELEGRAM_BOT_TOKEN),
+      hasChatId: Boolean(env.TELEGRAM_CHAT_ID),
+    };
   }
 
   const todayStr = istNow.toISOString().slice(0, 10).replace(/-/g, "");
@@ -223,6 +228,8 @@ export default {
         activeSource: feed.activeSource,
         itemsParsed: feed.items.length,
         sampleItem: feed.items[0] || null,
+        hasToken: Boolean(env.TELEGRAM_BOT_TOKEN),
+        hasChatId: Boolean(env.TELEGRAM_CHAT_ID),
         telegramDestinationsConfigured: targets.length,
         bseDebug: feed.bseDebug,
         nseDebug: feed.nseDebug || null,
@@ -239,6 +246,8 @@ export default {
         status: "ok",
         windowIST: "08:00 AM - 09:00 PM IST (Every day)",
         currentIST: istNow.toISOString().replace("T", " ").slice(0, 19),
+        hasToken: Boolean(env.TELEGRAM_BOT_TOKEN),
+        hasChatId: Boolean(env.TELEGRAM_CHAT_ID),
         telegramDestinationsConfigured: targets.length,
         trackedCountToday: seenCount,
       });
