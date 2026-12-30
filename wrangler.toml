@@ -1,9 +1,9 @@
 name = "bse-live-news-bot"
 main = "worker.js"
 compatibility_date = "2025-01-01"
+keep_vars = true
 
 [triggers]
-# Runs every minute strictly between 8:00 AM IST (02:30 UTC) and 9:00 PM IST (15:30 UTC), every day
 crons = [
   "30-59 2 * * *",
   "*/1 3-14 * * *",
