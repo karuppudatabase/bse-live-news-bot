@@ -16,7 +16,7 @@ const ALLOWED_KEYWORDS = [
   "event",
   "split",
   "announcement",
-  "exchange filing",
+
 ];
 
 // Specific suspended or SME scrips/symbols to always ignore
