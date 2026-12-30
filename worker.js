@@ -1,4 +1,5 @@
 const BSE_XML_URL = "https://bseindia.com";
+const NSE_RSS_URL = "https://nseindia.com";
 
 const HOT_KEYWORDS = [
   "financial results",
@@ -22,19 +23,21 @@ function getIstDate() {
 function getTelegramTargets(env) {
   const targets = [];
   if (env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID) {
-    const ids = env.TELEGRAM_CHAT_ID.split(",")
+    const ids = String(env.TELEGRAM_CHAT_ID)
+      .split(",")
       .map((id) => id.trim())
       .filter(Boolean);
     for (const chatId of ids) {
-      targets.push({ token: env.TELEGRAM_BOT_TOKEN.trim(), chatId });
+      targets.push({ token: String(env.TELEGRAM_BOT_TOKEN).trim(), chatId });
     }
   }
   if (env.TELEGRAM_BOT_TOKEN_2 && env.TELEGRAM_CHAT_ID_2) {
-    const ids2 = env.TELEGRAM_CHAT_ID_2.split(",")
+    const ids2 = String(env.TELEGRAM_BOT_TOKEN_2)
+      .split(",")
       .map((id) => id.trim())
       .filter(Boolean);
     for (const chatId of ids2) {
-      targets.push({ token: env.TELEGRAM_BOT_TOKEN_2.trim(), chatId });
+      targets.push({ token: String(env.TELEGRAM_BOT_TOKEN_2).trim(), chatId });
     }
   }
   return targets;
@@ -57,34 +60,66 @@ function extractTag(block, tagName) {
   return match ? decodeXmlEntities(match[1]) : "";
 }
 
-async function fetchBseRssItems() {
-  const resp = await fetch(`${BSE_XML_URL}?t=${Date.now()}`, {
-    headers: {
-      "User-Agent":
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-      Accept: "application/xml, text/xml, application/rss+xml, */*",
-      "Accept-Language": "en-US,en;q=0.9",
-      Referer: "https://bseindia.com",
-    },
-  });
+function extractLink(block) {
+  const tagLink = extractTag(block, "link");
+  if (tagLink) return tagLink;
+  const hrefMatch = block.match(/<link[^>]+href=["']([^"']+)["']/i);
+  return hrefMatch ? decodeXmlEntities(hrefMatch[1]) : "";
+}
 
-  const rawText = await resp.text();
-  if (!resp.ok) {
-    return { ok: false, status: resp.status, snippet: rawText.slice(0, 200), items: [] };
+async function fetchXmlFeed(url, sourceLabel, referer) {
+  try {
+    const resp = await fetch(`${url}?t=${Date.now()}`, {
+      headers: {
+        "User-Agent":
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        Accept: "application/xml, text/xml, application/rss+xml, */*",
+        "Accept-Language": "en-US,en;q=0.9",
+        Referer: referer,
+      },
+    });
+
+    const rawText = await resp.text();
+    if (!resp.ok) {
+      return { source: sourceLabel, ok: false, status: resp.status, snippet: rawText.slice(0, 200), items: [] };
+    }
+
+    const blocks =
+      rawText.match(/<item\b[\s\S]*?<\/item>/gi) ||
+      rawText.match(/<entry\b[\s\S]*?<\/entry>/gi) ||
+      [];
+
+    const items = blocks.map((block) => {
+      const title = extractTag(block, "title");
+      const link = extractLink(block);
+      const description = extractTag(block, "description") || extractTag(block, "summary");
+      const pubDate = extractTag(block, "pubDate") || extractTag(block, "updated");
+      const guid = extractTag(block, "guid") || extractTag(block, "id") || link || `${sourceLabel}_${title}_${pubDate}`;
+
+      return { source: sourceLabel, guid, title, link, description, pubDate };
+    });
+
+    return { source: sourceLabel, ok: true, status: resp.status, snippet: rawText.slice(0, 200), items };
+  } catch (err) {
+    return { source: sourceLabel, ok: false, status: 0, snippet: String(err), items: [] };
+  }
+}
+
+async function fetchAllFeeds() {
+  const bse = await fetchXmlFeed(BSE_XML_URL, "BSE", "https://bseindia.com");
+  if (bse.items.length > 0) {
+    return { activeSource: "BSE", status: bse.status, items: bse.items, bseDebug: bse };
   }
 
-  const itemBlocks = rawText.match(/<item>[\s\S]*?<\/item>/gi) || [];
-  const items = itemBlocks.map((block) => {
-    const title = extractTag(block, "title");
-    const link = extractTag(block, "link");
-    const description = extractTag(block, "description");
-    const pubDate = extractTag(block, "pubDate");
-    const guid = extractTag(block, "guid") || link || `${title}_${pubDate}`;
-
-    return { guid, title, link, description, pubDate };
-  });
-
-  return { ok: true, status: resp.status, snippet: rawText.slice(0, 200), items };
+  // Fallback to NSE Archives RSS feed if BSE XML returns 0 items
+  const nse = await fetchXmlFeed(NSE_RSS_URL, "NSE", "https://nseindia.com");
+  return {
+    activeSource: nse.items.length > 0 ? "NSE" : "NONE",
+    status: nse.status || bse.status,
+    items: nse.items,
+    bseDebug: { status: bse.status, snippet: bse.snippet },
+    nseDebug: { status: nse.status, snippet: nse.snippet },
+  };
 }
 
 async function sendTelegramToAll(targets, text) {
@@ -120,14 +155,14 @@ async function processAnnouncements(env, { seedOnly = false, bypassTimeGuard = f
   }
 
   const todayStr = istNow.toISOString().slice(0, 10).replace(/-/g, "");
-  const kvKey = `seen_bse_${todayStr}`;
+  const kvKey = `seen_filings_${todayStr}`;
 
   const savedRaw = await env.NEWS_KV.get(kvKey);
   const seenIds = new Set(savedRaw ? JSON.parse(savedRaw) : []);
   let hasNewItems = false;
   let alertsSent = 0;
 
-  const feed = await fetchBseRssItems();
+  const feed = await fetchAllFeeds();
   const maxAlertsPerRun = Math.max(1, Math.floor(42 / Math.max(1, targets.length)));
 
   for (const item of feed.items.reverse()) {
@@ -140,14 +175,14 @@ async function processAnnouncements(env, { seedOnly = false, bypassTimeGuard = f
 
     const combinedText = `${item.title} ${item.description}`.toLowerCase();
     const isHot = HOT_KEYWORDS.some((kw) => combinedText.includes(kw));
-    const badge = isHot ? "🔥 HOT BSE FILING" : "📢 BSE FILING";
+    const badge = isHot ? `🔥 HOT ${item.source} FILING` : `📢 ${item.source} FILING`;
 
     const msg =
       `<b>${badge}</b>\n` +
       `🏢 <b>${item.title}</b>\n` +
       (item.pubDate ? `🕒 ${item.pubDate}\n\n` : "\n") +
       (item.description ? `📝 ${item.description.slice(0, 500)}\n\n` : "") +
-      (item.link ? `📄 <a href="${item.link}">Open Official BSE Filing</a>` : "");
+      (item.link ? `📄 <a href="${item.link}">Open Official ${item.source} Filing</a>` : "");
 
     const delivered = await sendTelegramToAll(targets, msg);
     if (delivered > 0) alertsSent++;
@@ -161,7 +196,8 @@ async function processAnnouncements(env, { seedOnly = false, bypassTimeGuard = f
 
   return {
     status: "executed",
-    bseHttpStatus: feed.status,
+    activeSource: feed.activeSource,
+    httpStatus: feed.status,
     dateIST: todayStr,
     timeIST: istNow.toISOString().slice(11, 19),
     telegramDestinations: targets.length,
@@ -182,20 +218,21 @@ export default {
     const targets = getTelegramTargets(env);
 
     if (url.pathname === "/debug") {
-      const feed = await fetchBseRssItems();
+      const feed = await fetchAllFeeds();
       return Response.json({
-        bseHttpStatus: feed.status,
-        ok: feed.ok,
+        activeSource: feed.activeSource,
         itemsParsed: feed.items.length,
         sampleItem: feed.items[0] || null,
-        rawSnippet: feed.snippet,
+        telegramDestinationsConfigured: targets.length,
+        bseDebug: feed.bseDebug,
+        nseDebug: feed.nseDebug || null,
       });
     }
 
     if (url.pathname === "/status") {
       const istNow = getIstDate();
       const todayStr = istNow.toISOString().slice(0, 10).replace(/-/g, "");
-      const savedRaw = await env.NEWS_KV.get(`seen_bse_${todayStr}`);
+      const savedRaw = await env.NEWS_KV.get(`seen_filings_${todayStr}`);
       const seenCount = savedRaw ? JSON.parse(savedRaw).length : 0;
 
       return Response.json({
@@ -218,7 +255,7 @@ export default {
     }
 
     return new Response(
-      "BSE Live News Telegram Worker is active.\nEndpoints: /status | /seed | /run | /debug",
+      "BSE/NSE Live News Telegram Worker is active.\nEndpoints: /status | /seed | /run | /debug",
       { status: 200, headers: { "Content-Type": "text/plain" } }
     );
   },
