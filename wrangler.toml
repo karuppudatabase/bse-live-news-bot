@@ -12,4 +12,4 @@ crons = [
 
 [[kv_namespaces]]
 binding = "NEWS_KV"
-id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+id = "80c4025034a94ea9979038f8dec6bd7b"
