@@ -2,15 +2,14 @@ const NSE_EQUITY_CSV_URL = new URL("/content/equities/EQUITY_L.csv", "https://ns
 const BSE_XML_URL = new URL("/data/xml/announcements.xml", "https://www.bseindia.com").href;
 const NSE_RSS_URL = new URL("/content/RSS/Online_announcements.xml", "https://nsearchives.nseindia.com").href;
 
-// Strict 3-Gate Thresholds (All NSE EQ Stocks across A-Z, Continuous One-by-One Alerts)
-const MIN_DRAWDOWN_PCT = -90.0; // Gate 1: Drawdown <= -90.0% from ATH
+// Strict Filter Rules
+const MIN_DRAWDOWN_PCT = -90.0; // Gate 1: Drawdown <= -90.0% from All-Time High
 const MIN_CURRENT_PRICE = 20.0; // Gate 2: Current price strictly above ₹20 (CMP > ₹20)
 
-// Safe batch size on Cloudflare Free Plan (38 Yahoo calls + up to 8 mcap/news/telegram calls < 50 subrequest cap)
-const BATCH_SIZE = 38;
-const MAX_MATCHES_PER_RUN = 1; // Sends 1 passed stock per minute continuously until every match is sent
+// Batch 30: Checks 30 stocks per minute AND delivers up to all 30 matched stocks at the same time in 1 minute
+const BATCH_SIZE = 30;
+const MAX_MATCHES_PER_RUN = 30;
 
-// In-isolate memory cache
 const MEM_STORE = new Map();
 
 function getIstDate() {
@@ -24,12 +23,9 @@ function getKv(env) {
 async function getStateValue(key, kv = null, baseOrigin = "https://bse-live-news-bot.karuppasamyvadivelsvbt1234.workers.dev") {
   if (MEM_STORE.has(key)) {
     const entry = MEM_STORE.get(key);
-    if (entry.expiresAt > Date.now()) {
-      return entry.value;
-    }
+    if (entry.expiresAt > Date.now()) return entry.value;
     MEM_STORE.delete(key);
   }
-
   try {
     const cache = caches.default;
     const cacheUrl = new URL(`/__state/${encodeURIComponent(key)}`, baseOrigin).href;
@@ -40,7 +36,6 @@ async function getStateValue(key, kv = null, baseOrigin = "https://bse-live-news
       return txt;
     }
   } catch (e) {}
-
   if (kv) {
     try {
       const kvVal = await kv.get(key);
@@ -50,14 +45,12 @@ async function getStateValue(key, kv = null, baseOrigin = "https://bse-live-news
       }
     } catch (e) {}
   }
-
   return null;
 }
 
 async function setStateValue(key, value, ttlSeconds = 172800, kv = null, baseOrigin = "https://bse-live-news-bot.karuppasamyvadivelsvbt1234.workers.dev", writeToKv = true) {
   const strVal = String(value);
   MEM_STORE.set(key, { value: strVal, expiresAt: Date.now() + ttlSeconds * 1000 });
-
   try {
     const cache = caches.default;
     const cacheUrl = new URL(`/__state/${encodeURIComponent(key)}`, baseOrigin).href;
@@ -71,7 +64,6 @@ async function setStateValue(key, value, ttlSeconds = 172800, kv = null, baseOri
       })
     );
   } catch (e) {}
-
   if (kv && writeToKv) {
     try {
       await kv.put(key, strVal, { expirationTtl: ttlSeconds });
@@ -148,7 +140,6 @@ function extractLink(block) {
   return hrefMatch ? decodeXmlEntities(hrefMatch[1]) : "";
 }
 
-// Weave ALL ~2,473 NSE EQ stocks across A-Z round-robin so every batch hits all letters
 function interleaveAllLetters(stocks) {
   const buckets = new Map();
   for (const st of stocks) {
@@ -157,12 +148,10 @@ function interleaveAllLetters(stocks) {
     if (!buckets.has(key)) buckets.set(key, []);
     buckets.get(key).push(st);
   }
-
   const letters = Array.from(buckets.keys()).sort();
   const interleaved = [];
   let idx = 0;
   let added = true;
-
   while (added) {
     added = false;
     for (const letter of letters) {
@@ -174,18 +163,15 @@ function interleaveAllLetters(stocks) {
     }
     idx++;
   }
-
   return interleaved;
 }
 
 async function getNseEqMasterList(kv, todayStr, baseOrigin) {
-  const kvKey = `nse_eq_continuous_az_${todayStr}`;
-  const fallbackKey = "nse_eq_continuous_az_latest";
+  const kvKey = `nse_eq_batch30_same_time_${todayStr}`;
+  const fallbackKey = "nse_eq_batch30_same_time_latest";
 
   const cachedRaw = await getStateValue(kvKey, kv, baseOrigin);
-  if (cachedRaw) {
-    return JSON.parse(cachedRaw);
-  }
+  if (cachedRaw) return JSON.parse(cachedRaw);
 
   try {
     const resp = await fetch(`${NSE_EQUITY_CSV_URL}?_t=${Date.now()}`, {
@@ -196,7 +182,6 @@ async function getNseEqMasterList(kv, todayStr, baseOrigin) {
         Referer: "https://www.nseindia.com/",
       },
     });
-
     if (resp.ok) {
       const csvText = await resp.text();
       const lines = csvText.split(/\r?\n/).filter(Boolean);
@@ -211,11 +196,9 @@ async function getNseEqMasterList(kv, todayStr, baseOrigin) {
         const symbol = (cols[symIdx >= 0 ? symIdx : 0] || "").trim().toUpperCase();
         const name = (cols[nameIdx >= 0 ? nameIdx : 1] || "").trim();
         const series = (cols[seriesIdx >= 0 ? seriesIdx : 2] || "").trim().toUpperCase();
-
         if (!symbol || series !== "EQ") continue;
         rawStocks.push({ symbol, name, normName: normalizeText(name) });
       }
-
       if (rawStocks.length > 100) {
         const orderedStocks = interleaveAllLetters(rawStocks);
         const payload = JSON.stringify(orderedStocks);
@@ -229,13 +212,42 @@ async function getNseEqMasterList(kv, todayStr, baseOrigin) {
   } catch (e) {}
 
   const fallbackRaw = await getStateValue(fallbackKey, kv, baseOrigin);
-  if (fallbackRaw) {
-    return JSON.parse(fallbackRaw);
-  }
-
-  throw new Error("Failed to load NSE EQUITY_L.csv and no fallback cache available");
+  if (fallbackRaw) return JSON.parse(fallbackRaw);
+  throw new Error("Failed to load NSE EQUITY_L.csv");
 }
 
+// Fetch live Market Cap for all 30 symbols in 1 single batch API call (uses only 1 subrequest!)
+async function fetchBatchMarketCaps(symbols) {
+  const mcapMap = new Map();
+  if (!symbols || symbols.length === 0) return mcapMap;
+
+  const joined = symbols.map((s) => `${encodeURIComponent(s)}.NS`).join(",");
+  for (const host of ["query1.finance.yahoo.com", "query2.finance.yahoo.com"]) {
+    try {
+      const resp = await fetch(`https://${host}/v7/finance/quote?symbols=${joined}`, {
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+          Accept: "application/json",
+        },
+      });
+      if (!resp.ok) continue;
+      const data = await resp.json();
+      const results = data?.quoteResponse?.result || [];
+      for (const item of results) {
+        const sym = String(item.symbol || "").replace(/\.NS$/i, "").toUpperCase();
+        const rawMcap = Number(item.marketCap);
+        if (sym && rawMcap > 0) {
+          mcapMap.set(sym, Number((rawMcap / 10000000).toFixed(2)));
+        }
+      }
+      if (mcapMap.size > 0) break;
+    } catch (e) {}
+  }
+  return mcapMap;
+}
+
+// Fetch live price & All-Time High from Yahoo Finance (.NS)
 async function fetchStockDrawdown(symbol, hostIdx = 0) {
   const host = hostIdx % 2 === 0 ? "query1.finance.yahoo.com" : "query2.finance.yahoo.com";
   const url = `https://${host}/v8/finance/chart/${encodeURIComponent(symbol)}.NS?range=max&interval=1mo`;
@@ -267,7 +279,6 @@ async function fetchStockDrawdown(symbol, hostIdx = 0) {
     }
 
     if (!allTimeHigh || allTimeHigh <= 0) return null;
-
     const drawdownPct = ((currentPrice - allTimeHigh) / allTimeHigh) * 100;
 
     return {
@@ -281,130 +292,21 @@ async function fetchStockDrawdown(symbol, hostIdx = 0) {
   }
 }
 
-async function fetchCurrentMarketCapCrores(symbol, currentPrice) {
-  try {
-    const screenerUrl = `https://www.screener.in/company/${encodeURIComponent(symbol)}/`;
-    const resp = await fetch(screenerUrl, {
-      headers: {
-        "User-Agent":
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        Accept: "text/html,application/xhtml+xml,*/*",
-      },
-    });
-    if (resp.ok) {
-      const html = await resp.text();
-      const mcapMatch =
-        html.match(/Market Cap[\s\S]{0,180}?₹\s*<span class="number">([\d,.]+)<\/span>\s*Cr/i) ||
-        html.match(/Market Cap[\s\S]{0,120}?([\d,]+(?:\.\d+)?)\s*Cr/i);
-      if (mcapMatch && mcapMatch[1]) {
-        const val = parseFloat(mcapMatch[1].replace(/,/g, ""));
-        if (val > 0) return Number(val.toFixed(2));
-      }
-    }
-  } catch (e) {}
-
-  try {
-    const homeResp = await fetch("https://www.nseindia.com/", {
-      headers: {
-        "User-Agent":
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        Accept: "text/html,*/*",
-      },
-    });
-    const rawCookie = homeResp.headers.get("set-cookie") || "";
-    const cookieHeader = rawCookie
-      .split(",")
-      .map((c) => c.split(";")[0].trim())
-      .filter(Boolean)
-      .join("; ");
-
-    if (cookieHeader) {
-      const nseUrl = `https://www.nseindia.com/api/quote-equity?symbol=${encodeURIComponent(symbol)}`;
-      const resp = await fetch(nseUrl, {
-        headers: {
-          "User-Agent":
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-          Accept: "application/json,text/plain,*/*",
-          Referer: `https://www.nseindia.com/get-quotes/equity?symbol=${encodeURIComponent(symbol)}`,
-          Cookie: cookieHeader,
-        },
-      });
-      if (resp.ok) {
-        const data = await resp.json();
-        const issuedSize = Number(data?.securityInfo?.issuedSize);
-        const livePrice = Number(data?.priceInfo?.lastPrice) || currentPrice;
-        if (issuedSize > 0 && livePrice > 0) {
-          const mcapCr = (issuedSize * livePrice) / 10000000;
-          return Number(mcapCr.toFixed(2));
-        }
-      }
-    }
-  } catch (e) {}
-
-  try {
-    const yhUrl = `https://query1.finance.yahoo.com/v10/finance/quoteSummary/${encodeURIComponent(symbol)}.NS?modules=price`;
-    const resp = await fetch(yhUrl, {
-      headers: {
-        "User-Agent":
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        Accept: "application/json",
-      },
-    });
-    if (resp.ok) {
-      const data = await resp.json();
-      const rawMcap = Number(data?.quoteSummary?.result?.[0]?.price?.marketCap?.raw);
-      if (rawMcap > 0) {
-        const mcapCr = rawMcap / 10000000;
-        return Number(mcapCr.toFixed(2));
-      }
-    }
-  } catch (e) {}
-
-  try {
-    const yhQuoteUrl = `https://query2.finance.yahoo.com/v7/finance/quote?symbols=${encodeURIComponent(symbol)}.NS`;
-    const resp = await fetch(yhQuoteUrl, {
-      headers: {
-        "User-Agent":
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        Accept: "application/json",
-      },
-    });
-    if (resp.ok) {
-      const data = await resp.json();
-      const rawMcap = Number(data?.quoteResponse?.result?.[0]?.marketCap);
-      if (rawMcap > 0) {
-        const mcapCr = rawMcap / 10000000;
-        return Number(mcapCr.toFixed(2));
-      }
-    }
-  } catch (e) {}
-
-  return null;
-}
-
 function getMarketCapCategory(mcapCr) {
-  if (mcapCr === null || mcapCr === undefined || isNaN(mcapCr) || mcapCr <= 0) {
-    return "SMALL CAP";
-  }
+  if (mcapCr === null || mcapCr === undefined || isNaN(mcapCr) || mcapCr <= 0) return "SMALL CAP";
   if (mcapCr >= 85000) return "LARGE CAP";
   if (mcapCr >= 28000) return "MID CAP";
   return "SMALL CAP";
 }
 
 function formatMarketCap(mcapCr) {
-  if (mcapCr === null || mcapCr === undefined || isNaN(mcapCr) || mcapCr <= 0) {
-    return "Unavailable";
-  }
+  if (mcapCr === null || mcapCr === undefined || isNaN(mcapCr) || mcapCr <= 0) return "Unavailable";
   return `₹${mcapCr.toLocaleString("en-IN", { maximumFractionDigits: 2 })} Cr`;
 }
 
 function computePrevTopMarketCap(currentMcapCr, currentPrice, allTimeHigh) {
   if (!currentMcapCr || currentMcapCr <= 0 || !currentPrice || currentPrice <= 0 || !allTimeHigh || allTimeHigh <= 0) {
-    return {
-      prevTopMcapCr: null,
-      prevTopMcapFormatted: "Unavailable",
-      prevTopCategory: "SMALL CAP",
-    };
+    return { prevTopMcapCr: null, prevTopMcapFormatted: "Unavailable", prevTopCategory: "SMALL CAP" };
   }
   const prevTopMcapCr = Number((currentMcapCr * (allTimeHigh / currentPrice)).toFixed(2));
   return {
@@ -416,7 +318,6 @@ function computePrevTopMarketCap(currentMcapCr, currentPrice, allTimeHigh) {
 
 function classifySentimentUnblocked(title, description = "") {
   const text = `${title} ${description}`.toLowerCase();
-
   const badWords = [
     "loss", "net loss", "decline", "falls", "fell", "plunge", "plunges", "slump",
     "crash", "crashes", "downgrade", "downgraded", "default", "fraud", "penalty",
@@ -425,7 +326,6 @@ function classifySentimentUnblocked(title, description = "") {
     "surveillance", "lower circuit", "52-week low", "52 week low", "all-time low",
     "shutdown", "strike", "termination", "cancellation", "show cause", "suspension",
   ];
-
   const goodWords = [
     "profit", "net profit", "surge", "surges", "jump", "jumps", "rally", "rallies",
     "gain", "gains", "upgrade", "upgraded", "dividend", "bonus", "split", "buyback",
@@ -433,10 +333,8 @@ function classifySentimentUnblocked(title, description = "") {
     "approval", "usfda", "launch", "acquisition", "purchase", "bought", "release of pledge",
     "upper circuit", "52-week high", "52 week high", "turnaround", "debt free", "qip",
   ];
-
   const isBad = badWords.some((w) => text.includes(w));
   const isGood = goodWords.some((w) => text.includes(w));
-
   if (isBad && !isGood) return "🔴 BAD NEWS";
   if (isGood && !isBad) return "🟢 GOOD NEWS";
   if (isBad && isGood) return "🔴 BAD NEWS";
@@ -467,7 +365,6 @@ async function fetchXmlFeed(url, sourceLabel, referer) {
       rawText.match(/<item\b[\s\S]*?<\/item>/gi) ||
       rawText.match(/<entry\b[\s\S]*?<\/entry>/gi) ||
       [];
-
     return blocks.map((block) => ({
       source: sourceLabel,
       title: extractTag(block, "title"),
@@ -488,7 +385,8 @@ async function fetchExchangeFeeds() {
   return [...bseItems, ...nseItems];
 }
 
-async function checkStockMarketNews(stock, exchangeItems) {
+// Check 48h news for a matched stock (uses at most 1 Google News subrequest per match, up to 14 matches)
+async function checkStockMarketNews(stock, exchangeItems, allowGnewsFetch = true) {
   const matchedNews = [];
   const symRegex = new RegExp(`\\b${stock.symbol}\\b`, "i");
 
@@ -511,24 +409,26 @@ async function checkStockMarketNews(stock, exchangeItems) {
     }
   }
 
-  const gnewsQuery = encodeURIComponent(`("${stock.name}" OR "${stock.symbol}") share price news when:2d`);
-  const gnewsUrl = `https://news.google.com/rss/search?q=${gnewsQuery}&hl=en-IN&gl=IN&ceid=IN:en`;
-  const gnewsItems = await fetchXmlFeed(gnewsUrl, "MARKET-NEWS", null);
+  if (allowGnewsFetch) {
+    const gnewsQuery = encodeURIComponent(`("${stock.name}" OR "${stock.symbol}") share price news when:2d`);
+    const gnewsUrl = `https://news.google.com/rss/search?q=${gnewsQuery}&hl=en-IN&gl=IN&ceid=IN:en`;
+    const gnewsItems = await fetchXmlFeed(gnewsUrl, "MARKET-NEWS", null);
 
-  const seenTitles = new Set(matchedNews.map((n) => normalizeText(n.title).slice(0, 40)));
-  for (const item of gnewsItems.slice(0, 5)) {
-    if (!isWithinLastTwoDays(item.pubDate)) continue;
-    const key = normalizeText(item.title).slice(0, 40);
-    if (key && seenTitles.has(key)) continue;
-    if (key) seenTitles.add(key);
+    const seenTitles = new Set(matchedNews.map((n) => normalizeText(n.title).slice(0, 40)));
+    for (const item of gnewsItems.slice(0, 3)) {
+      if (!isWithinLastTwoDays(item.pubDate)) continue;
+      const key = normalizeText(item.title).slice(0, 40);
+      if (key && seenTitles.has(key)) continue;
+      if (key) seenTitles.add(key);
 
-    matchedNews.push({
-      source: item.source,
-      sentiment: classifySentimentUnblocked(item.title, item.description),
-      title: item.title,
-      link: item.link,
-      pubDate: item.pubDate,
-    });
+      matchedNews.push({
+        source: item.source,
+        sentiment: classifySentimentUnblocked(item.title, item.description),
+        title: item.title,
+        link: item.link,
+        pubDate: item.pubDate,
+      });
+    }
   }
 
   let overallNewsStatus = "⚪ NO NEWS";
@@ -544,34 +444,50 @@ async function checkStockMarketNews(stock, exchangeItems) {
   return {
     overallNewsStatus,
     newsCount: matchedNews.length,
-    headlines: matchedNews.slice(0, 4),
+    headlines: matchedNews.slice(0, 2),
   };
 }
 
-async function sendTelegramAlert(token, chatIds, text) {
-  let sent = 0;
+// Sends up to all 30 matched stocks at the exact same time, automatically splitting into 3850-char Telegram messages
+async function sendTelegramDigestChunks(token, chatIds, headerText, blocks) {
+  let sentCount = 0;
   const tgUrl = new URL(`/bot${token}/sendMessage`, "https://api.telegram.org").href;
-  for (const chatId of chatIds) {
-    try {
-      const resp = await fetch(tgUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          chat_id: chatId,
-          text,
-          parse_mode: "HTML",
-          disable_web_page_preview: true,
-        }),
-      });
-      if (resp.ok) sent++;
-    } catch (e) {}
+
+  const messages = [];
+  let currentMsg = headerText;
+
+  for (const block of blocks) {
+    if (currentMsg.length + block.length + 4 > 3850) {
+      messages.push(currentMsg);
+      currentMsg = block;
+    } else {
+      currentMsg += `\n\n${block}`;
+    }
   }
-  return sent;
+  if (currentMsg) messages.push(currentMsg);
+
+  for (const chatId of chatIds) {
+    for (const msg of messages) {
+      try {
+        const resp = await fetch(tgUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            chat_id: chatId,
+            text: msg,
+            parse_mode: "HTML",
+            disable_web_page_preview: true,
+          }),
+        });
+        if (resp.ok) sentCount++;
+      } catch (e) {}
+    }
+  }
+  return sentCount;
 }
 
-// Continuous One-by-One Scanner across ALL 2,473 NSE EQ Stocks (A-Z)
-// Sends 1 passed stock per minute continuously until every qualifying stock is delivered
-async function runContinuousOneByOneScan(env, customBatchSize = null, baseOrigin = "https://bse-live-news-bot.karuppasamyvadivelsvbt1234.workers.dev", isManualRun = false) {
+// Scans 30 stocks per minute and delivers ALL matched stocks (up to 30 out of 30) to Telegram in the SAME minute
+async function runBatch30SameTimeScan(env, baseOrigin = "https://bse-live-news-bot.karuppasamyvadivelsvbt1234.workers.dev", isManualRun = false) {
   const kv = getKv(env);
   const istNow = getIstDate();
   const todayStr = istNow.toISOString().slice(0, 10).replace(/-/g, "");
@@ -580,9 +496,9 @@ async function runContinuousOneByOneScan(env, customBatchSize = null, baseOrigin
   const stocks = await getNseEqMasterList(kv, todayStr, baseOrigin);
   const totalStocks = stocks.length;
 
-  const cursorKey = "nse_continuous_1by1_cursor_idx";
-  const kvExhaustedKey = `nse_continuous_1by1_kvfull_${todayStr}`;
-  const hitsKey = `nse_continuous_1by1_hits_${todayStr}`;
+  const cursorKey = "nse_batch30_sametime_cursor_idx";
+  const kvExhaustedKey = `nse_batch30_sametime_kvfull_${todayStr}`;
+  const hitsKey = `nse_batch30_sametime_hits_${todayStr}`;
 
   const [cursorRaw, kvFullRaw, hitsRaw] = await Promise.all([
     getStateValue(cursorKey, kv, baseOrigin),
@@ -590,24 +506,24 @@ async function runContinuousOneByOneScan(env, customBatchSize = null, baseOrigin
     getStateValue(hitsKey, kv, baseOrigin),
   ]);
 
-  const batchSize = customBatchSize || BATCH_SIZE;
   let startIdx = 0;
-
   if (kvFullRaw) {
     const slot = isManualRun ? Math.floor(Date.now() / 4000) : Math.floor(Date.now() / 60000);
-    startIdx = (slot * batchSize) % totalStocks;
+    startIdx = (slot * BATCH_SIZE) % totalStocks;
   } else {
     startIdx = cursorRaw ? parseInt(cursorRaw, 10) : 0;
     if (isNaN(startIdx) || startIdx < 0 || startIdx >= totalStocks) startIdx = 0;
   }
 
-  const endIdx = Math.min(startIdx + batchSize, totalStocks);
+  const endIdx = Math.min(startIdx + BATCH_SIZE, totalStocks);
   const batch = stocks.slice(startIdx, endIdx);
   const nextCursor = endIdx >= totalStocks ? 0 : endIdx;
 
-  const quotes = await Promise.all(
-    batch.map((stock, i) => fetchStockDrawdown(stock.symbol, startIdx + i))
-  );
+  // 30 chart subrequests + 1 batch Market Cap subrequest = 31 subrequests total (19 left for news + Telegram!)
+  const [quotes, batchMcapMap] = await Promise.all([
+    Promise.all(batch.map((stock, i) => fetchStockDrawdown(stock.symbol, startIdx + i))),
+    fetchBatchMarketCaps(batch.map((s) => s.symbol)),
+  ]);
 
   let gate1Failed = 0;
   let gate2Failed = 0;
@@ -637,31 +553,28 @@ async function runContinuousOneByOneScan(env, customBatchSize = null, baseOrigin
   let hitsUpdated = false;
 
   const unalertedMatches = passedGate1And2.filter((m) => !alertedSymbols.has(m.stock.symbol));
-  // If >1 match in this batch, hold cursor so the next minute immediately sends the next passed stock one by one
-  const deferredMoreMatches = unalertedMatches.length > MAX_MATCHES_PER_RUN;
 
   if (unalertedMatches.length > 0) {
-    const exchangeItems = await fetchExchangeFeeds();
+    const exchangeItems = await fetchExchangeFeeds(); // +2 subrequests (33 used)
     const { token, chatIds } = getTelegramConfig(env);
 
-    for (const match of unalertedMatches.slice(0, MAX_MATCHES_PER_RUN)) {
-      const { stock, quote } = match;
+    // Up to 14 Google News subrequests + 3 Telegram chunk subrequests = max 50 subrequests even if all 30 match!
+    const newsReports = await Promise.all(
+      unalertedMatches.slice(0, MAX_MATCHES_PER_RUN).map((match, idx) =>
+        checkStockMarketNews(match.stock, exchangeItems, idx < 14)
+      )
+    );
 
-      const symbolLockKey = `nse_continuous_1by1_sent_${todayStr}_${stock.symbol}`;
-      const alreadySentGlobal = await getStateValue(symbolLockKey, kv, baseOrigin);
-      if (alreadySentGlobal) {
-        alertedSymbols.add(stock.symbol);
-        continue;
-      }
+    const telegramBlocks = [];
 
-      await setStateValue(symbolLockKey, timeStrIST, 172800, kv, baseOrigin, true);
+    for (let i = 0; i < unalertedMatches.length && i < MAX_MATCHES_PER_RUN; i++) {
+      const { stock, quote } = unalertedMatches[i];
+      const newsReport = newsReports[i];
 
-      const currentMcapCr = await fetchCurrentMarketCapCrores(stock.symbol, quote.currentPrice);
+      const currentMcapCr = batchMcapMap.get(stock.symbol) || null;
       const currentCapCategory = getMarketCapCategory(currentMcapCr);
       const currentMcapFormatted = formatMarketCap(currentMcapCr);
       const prevTop = computePrevTopMarketCap(currentMcapCr, quote.currentPrice, quote.allTimeHigh);
-
-      const newsReport = await checkStockMarketNews(stock, exchangeItems);
 
       const hitNumber = existingHits.length + 1;
       const hitRecord = {
@@ -688,37 +601,32 @@ async function runContinuousOneByOneScan(env, customBatchSize = null, baseOrigin
       alertedSymbols.add(stock.symbol);
       hitsUpdated = true;
 
-      if (token && chatIds.length > 0) {
-        const newsLines =
-          newsReport.headlines.length > 0
-            ? newsReport.headlines
-                .map(
-                  (h) =>
-                    `• <b>${h.sentiment}</b> (${h.source}): ${h.title}${
-                      h.link ? ` (<a href="${h.link}">Link</a>)` : ""
-                    }`
-                )
-                .join("\n")
-            : "• <b>⚪ NO NEWS</b> — No news in the past 2 days.";
+      const topHeadline =
+        newsReport.headlines.length > 0
+          ? `${newsReport.headlines[0].sentiment} (${newsReport.headlines[0].source}): ${newsReport.headlines[0].title}${
+              newsReport.headlines[0].link ? ` (<a href="${newsReport.headlines[0].link}">Link</a>)` : ""
+            }`
+          : "⚪ NO NEWS (Past 48h)";
 
-        const msg =
-          `📉 <b>#${hitNumber} NSE -90%+ & ₹20+ ALERT (${quote.drawdownPct}%)</b>\n` +
-          `🏢 <b>${stock.name}</b> (<code>${stock.symbol}</code>)\n` +
-          `🏦 <b>Now MCap:</b> ${currentMcapFormatted} [<b>${currentCapCategory}</b>]\n` +
-          `🏔️ <b>Prev Top MCap (ATH):</b> ${prevTop.prevTopMcapFormatted} [<b>${prevTop.prevTopCategory}</b>]\n` +
-          `💰 <b>CMP:</b> ₹${quote.currentPrice} | <b>ATH:</b> ₹${quote.allTimeHigh}\n` +
-          `🕒 ${timeStrIST} IST\n\n` +
-          `📰 <b>News Status (48h):</b> ${newsReport.overallNewsStatus}\n` +
-          `${newsLines}`;
+      telegramBlocks.push(
+        `<b>#${hitNumber}. ${stock.name}</b> (<code>${stock.symbol}</code>) — <b>${quote.drawdownPct}%</b>\n` +
+          `💰 CMP: <b>₹${quote.currentPrice}</b> | ATH: ₹${quote.allTimeHigh}\n` +
+          `🏦 Now MCap: ${currentMcapFormatted} [<b>${currentCapCategory}</b>] | Prev Top: ${prevTop.prevTopMcapFormatted} [<b>${prevTop.prevTopCategory}</b>]\n` +
+          `📰 ${newsReport.overallNewsStatus}: ${topHeadline}`
+      );
+    }
 
-        const sent = await sendTelegramAlert(token, chatIds, msg);
-        if (sent > 0) newAlertsSent++;
-      }
+    if (telegramBlocks.length > 0 && token && chatIds.length > 0) {
+      const header =
+        `🚨 <b>NSE BATCH-30 SAME-TIME HITS (${telegramBlocks.length} Matched | ${timeStrIST} IST)</b>\n` +
+        `Rule: Drawdown &lt;= -90% | CMP &gt; ₹20`;
+      await sendTelegramDigestChunks(token, chatIds, header, telegramBlocks);
+      newAlertsSent = telegramBlocks.length;
     }
   }
 
-  const finalCursor = deferredMoreMatches ? startIdx : nextCursor;
-  const kvSaved = await setStateValue(cursorKey, String(finalCursor), 172800, kv, baseOrigin, true);
+  // Always advance immediately to next 30 stocks since all matches in this batch were delivered together
+  const kvSaved = await setStateValue(cursorKey, String(nextCursor), 172800, kv, baseOrigin, true);
   if (kv && !kvSaved && !kvFullRaw) {
     await setStateValue(kvExhaustedKey, "1", 86400, null, baseOrigin, false);
   }
@@ -729,18 +637,17 @@ async function runContinuousOneByOneScan(env, customBatchSize = null, baseOrigin
 
   return {
     status: "executed",
-    mode: "CONTINUOUS_1BY1_ALL_NSE_AZ_SCANNER",
+    mode: "BATCH_30_ALL_MATCHED_SAME_TIME_TELEGRAM",
     dateIST: todayStr,
     timeIST: timeStrIST,
     activeEqStocksCount: totalStocks,
     scannedRange: `${startIdx}-${endIdx - 1} of ${totalStocks}`,
     symbolsInBatch: batch.map((s) => s.symbol),
-    cursorNext: finalCursor,
-    queuedRemainingInBatch: Math.max(0, unalertedMatches.length - newAlertsSent),
+    cursorNext: nextCursor,
     gate1FailedAboveMinus90: gate1Failed,
     gate2FailedBelowOrEqual20: gate2Failed,
     passedGate1And2Count: passedGate1And2.length,
-    newTelegramAlertsSent: newAlertsSent,
+    newStocksSentToTelegramNow: newAlertsSent,
     totalHitsToday: existingHits.length,
     newHitsInThisBatch: newHits,
   };
@@ -749,7 +656,7 @@ async function runContinuousOneByOneScan(env, customBatchSize = null, baseOrigin
 export default {
   async scheduled(event, env, ctx) {
     ctx.waitUntil(
-      runContinuousOneByOneScan(env, null, "https://bse-live-news-bot.karuppasamyvadivelsvbt1234.workers.dev", false).catch((err) =>
+      runBatch30SameTimeScan(env, "https://bse-live-news-bot.karuppasamyvadivelsvbt1234.workers.dev", false).catch((err) =>
         console.error("Scheduled scan error:", err)
       )
     );
@@ -764,22 +671,16 @@ export default {
       const todayStr = istNow.toISOString().slice(0, 10).replace(/-/g, "");
 
       if (url.pathname === "/run") {
-        const customBatch = parseInt(url.searchParams.get("batch") || "0", 10);
-        const res = await runContinuousOneByOneScan(
-          env,
-          customBatch > 0 && customBatch <= 40 ? customBatch : null,
-          baseOrigin,
-          true
-        );
+        const res = await runBatch30SameTimeScan(env, baseOrigin, true);
         return Response.json(res);
       }
 
       if (url.pathname === "/hits") {
-        const hitsRaw = await getStateValue(`nse_continuous_1by1_hits_${todayStr}`, kv, baseOrigin);
+        const hitsRaw = await getStateValue(`nse_batch30_sametime_hits_${todayStr}`, kv, baseOrigin);
         const hits = hitsRaw ? JSON.parse(hitsRaw) : [];
         return Response.json({
           dateIST: todayStr,
-          rule: "Continuous One-by-One All NSE EQ Stocks (A-Z) | Drawdown <= -90% | CMP > ₹20 | Current & Prev Top MCap + Large/Mid/Small Cap | 48h Unblocked News",
+          rule: "Batch 30 Same-Time Telegram Delivery | Drawdown <= -90% | CMP > ₹20 | Current & Prev Top MCap + Large/Mid/Small Cap | 48h Unblocked News",
           totalHitsToday: hits.length,
           hits,
         });
@@ -790,14 +691,17 @@ export default {
         if (!sym) {
           return Response.json({ error: "Provide ?symbol=SAMMAANCAP" }, { status: 400 });
         }
-        const quote = await fetchStockDrawdown(sym, 0);
+        const [quote, mcapMap] = await Promise.all([
+          fetchStockDrawdown(sym, 0),
+          fetchBatchMarketCaps([sym]),
+        ]);
         if (!quote) {
           return Response.json({ symbol: sym, error: "Quote unavailable on Yahoo Finance (.NS)" }, { status: 404 });
         }
 
         const passGate1 = quote.drawdownPct <= MIN_DRAWDOWN_PCT;
         const passGate2 = quote.currentPrice > MIN_CURRENT_PRICE;
-        const currentMcapCr = await fetchCurrentMarketCapCrores(sym, quote.currentPrice);
+        const currentMcapCr = mcapMap.get(sym) || null;
         const currentCapCategory = getMarketCapCategory(currentMcapCr);
         const currentMcapFormatted = formatMarketCap(currentMcapCr);
         const prevTop = computePrevTopMarketCap(currentMcapCr, quote.currentPrice, quote.allTimeHigh);
@@ -807,7 +711,8 @@ export default {
           const exchangeItems = await fetchExchangeFeeds();
           newsReport = await checkStockMarketNews(
             { symbol: sym, name: sym, normName: normalizeText(sym) },
-            exchangeItems
+            exchangeItems,
+            true
           );
         }
 
@@ -828,20 +733,20 @@ export default {
       }
 
       if (url.pathname === "/reset") {
-        await setStateValue("nse_continuous_1by1_cursor_idx", "0", 172800, kv, baseOrigin, true);
+        await setStateValue("nse_batch30_sametime_cursor_idx", "0", 172800, kv, baseOrigin, true);
         return Response.json({ status: "cursor_reset_to_0" });
       }
 
       if (url.pathname === "/status") {
-        const cursor = (await getStateValue("nse_continuous_1by1_cursor_idx", kv, baseOrigin)) || "0";
-        const hitsRaw = await getStateValue(`nse_continuous_1by1_hits_${todayStr}`, kv, baseOrigin);
+        const cursor = (await getStateValue("nse_batch30_sametime_cursor_idx", kv, baseOrigin)) || "0";
+        const hitsRaw = await getStateValue(`nse_batch30_sametime_hits_${todayStr}`, kv, baseOrigin);
         const hitsCount = hitsRaw ? JSON.parse(hitsRaw).length : 0;
         return Response.json({
           status: "ok",
-          mode: "CONTINUOUS_1BY1_ALL_NSE_AZ_SCANNER",
+          mode: "BATCH_30_ALL_MATCHED_SAME_TIME_TELEGRAM",
           currentIST: istNow.toISOString().replace("T", " ").slice(0, 19),
           batchSizePerMinute: BATCH_SIZE,
-          deliveryMode: "Continuous one-by-one Telegram alerts (#1, #2, #3...) as each stock passes",
+          maxTelegramHitsAtSameTime: MAX_MATCHES_PER_RUN,
           gate1Rule: `Drawdown <= ${MIN_DRAWDOWN_PCT}%`,
           gate2Rule: `Current Price > ₹${MIN_CURRENT_PRICE}`,
           marketCapDisplay: "Current MCap + Prev Top MCap (ATH) with LARGE CAP / MID CAP / SMALL CAP",
@@ -852,7 +757,7 @@ export default {
       }
 
       return new Response(
-        `NSE Continuous One-by-One (A-Z) Scanner Active (38/min | Drawdown <= -90% | CMP > ₹20 | Current & Prev Top MCap + LARGE/MID/SMALL CAP).
+        `NSE Batch-30 Same-Time Telegram Scanner Active (30 stocks/min | Delivers up to 30 matched stocks at the same time | Drawdown <= -90% | CMP > ₹20).
 Endpoints: /run | /hits | /check?symbol=SAMMAANCAP | /status | /reset`,
         { status: 200, headers: { "Content-Type": "text/plain" } }
       );
