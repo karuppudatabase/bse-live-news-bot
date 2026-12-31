@@ -12,7 +12,7 @@ const NSE_GNEWS_RSS_URL = new URL(
 // Gate 3: Unblocked Market & Exchange News Check (🟢 GOOD NEWS / 🔴 BAD NEWS / 🟡 MARKET NEWS / ⚪ NO NEWS)
 const MIN_DRAWDOWN_PCT = -90.0;
 const MIN_CURRENT_PRICE = 50.0;
-const BATCH_SIZE = 25;
+const BATCH_SIZE = 50;
 const MAX_MATCHES_PER_RUN = 8;
 
 const BLOCKED_SCRIPS = [
