@@ -6,7 +6,8 @@ const NSE_RSS_URL = new URL("/content/RSS/Online_announcements.xml", "https://ns
 const MIN_DRAWDOWN_PCT = -90.0; // Gate 1: Drawdown <= -90.0% from All-Time High
 const MIN_CURRENT_PRICE = 20.0; // Gate 2: Current price strictly above ₹20 (CMP > ₹20)
 
-// Batch 30: Checks 30 stocks per minute AND delivers up to all 30 matched stocks at the same time in 1 minute
+// Batch 30: Checks 30 stocks per minute (83 batches = 83 mins for all 2,473 NSE EQ stocks)
+// Delivers all matched stocks in that batch (up to all 30 out of 30) to Telegram at the same time
 const BATCH_SIZE = 30;
 const MAX_MATCHES_PER_RUN = 30;
 
@@ -167,8 +168,8 @@ function interleaveAllLetters(stocks) {
 }
 
 async function getNseEqMasterList(kv, todayStr, baseOrigin) {
-  const kvKey = `nse_eq_batch30_same_time_${todayStr}`;
-  const fallbackKey = "nse_eq_batch30_same_time_latest";
+  const kvKey = `nse_eq_batch30_v4_${todayStr}`;
+  const fallbackKey = "nse_eq_batch30_v4_latest";
 
   const cachedRaw = await getStateValue(kvKey, kv, baseOrigin);
   if (cachedRaw) return JSON.parse(cachedRaw);
@@ -216,38 +217,68 @@ async function getNseEqMasterList(kv, todayStr, baseOrigin) {
   throw new Error("Failed to load NSE EQUITY_L.csv");
 }
 
-// Fetch live Market Cap for all 30 symbols in 1 single batch API call (uses only 1 subrequest!)
-async function fetchBatchMarketCaps(symbols) {
-  const mcapMap = new Map();
-  if (!symbols || symbols.length === 0) return mcapMap;
+async function fetchCurrentMarketCapCrores(symbol, currentPrice) {
+  try {
+    const screenerUrl = `https://www.screener.in/company/${encodeURIComponent(symbol)}/`;
+    const resp = await fetch(screenerUrl, {
+      headers: {
+        "User-Agent":
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        Accept: "text/html,application/xhtml+xml,*/*",
+      },
+    });
+    if (resp.ok) {
+      const html = await resp.text();
+      const mcapMatch =
+        html.match(/Market Cap[\s\S]{0,180}?₹\s*<span class="number">([\d,.]+)<\/span>\s*Cr/i) ||
+        html.match(/Market Cap[\s\S]{0,120}?([\d,]+(?:\.\d+)?)\s*Cr/i);
+      if (mcapMatch && mcapMatch[1]) {
+        const val = parseFloat(mcapMatch[1].replace(/,/g, ""));
+        if (val > 0) return Number(val.toFixed(2));
+      }
+    }
+  } catch (e) {}
 
-  const joined = symbols.map((s) => `${encodeURIComponent(s)}.NS`).join(",");
-  for (const host of ["query1.finance.yahoo.com", "query2.finance.yahoo.com"]) {
-    try {
-      const resp = await fetch(`https://${host}/v7/finance/quote?symbols=${joined}`, {
+  try {
+    const homeResp = await fetch("https://www.nseindia.com/", {
+      headers: {
+        "User-Agent":
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        Accept: "text/html,*/*",
+      },
+    });
+    const rawCookie = homeResp.headers.get("set-cookie") || "";
+    const cookieHeader = rawCookie
+      .split(",")
+      .map((c) => c.split(";")[0].trim())
+      .filter(Boolean)
+      .join("; ");
+
+    if (cookieHeader) {
+      const nseUrl = `https://www.nseindia.com/api/quote-equity?symbol=${encodeURIComponent(symbol)}`;
+      const resp = await fetch(nseUrl, {
         headers: {
           "User-Agent":
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-          Accept: "application/json",
+          Accept: "application/json,text/plain,*/*",
+          Referer: `https://www.nseindia.com/get-quotes/equity?symbol=${encodeURIComponent(symbol)}`,
+          Cookie: cookieHeader,
         },
       });
-      if (!resp.ok) continue;
-      const data = await resp.json();
-      const results = data?.quoteResponse?.result || [];
-      for (const item of results) {
-        const sym = String(item.symbol || "").replace(/\.NS$/i, "").toUpperCase();
-        const rawMcap = Number(item.marketCap);
-        if (sym && rawMcap > 0) {
-          mcapMap.set(sym, Number((rawMcap / 10000000).toFixed(2)));
+      if (resp.ok) {
+        const data = await resp.json();
+        const issuedSize = Number(data?.securityInfo?.issuedSize);
+        const livePrice = Number(data?.priceInfo?.lastPrice) || currentPrice;
+        if (issuedSize > 0 && livePrice > 0) {
+          return Number(((issuedSize * livePrice) / 10000000).toFixed(2));
         }
       }
-      if (mcapMap.size > 0) break;
-    } catch (e) {}
-  }
-  return mcapMap;
+    }
+  } catch (e) {}
+
+  return null;
 }
 
-// Fetch live price & All-Time High from Yahoo Finance (.NS)
 async function fetchStockDrawdown(symbol, hostIdx = 0) {
   const host = hostIdx % 2 === 0 ? "query1.finance.yahoo.com" : "query2.finance.yahoo.com";
   const url = `https://${host}/v8/finance/chart/${encodeURIComponent(symbol)}.NS?range=max&interval=1mo`;
@@ -385,7 +416,6 @@ async function fetchExchangeFeeds() {
   return [...bseItems, ...nseItems];
 }
 
-// Check 48h news for a matched stock (uses at most 1 Google News subrequest per match, up to 14 matches)
 async function checkStockMarketNews(stock, exchangeItems, allowGnewsFetch = true) {
   const matchedNews = [];
   const symRegex = new RegExp(`\\b${stock.symbol}\\b`, "i");
@@ -448,7 +478,6 @@ async function checkStockMarketNews(stock, exchangeItems, allowGnewsFetch = true
   };
 }
 
-// Sends up to all 30 matched stocks at the exact same time, automatically splitting into 3850-char Telegram messages
 async function sendTelegramDigestChunks(token, chatIds, headerText, blocks) {
   let sentCount = 0;
   const tgUrl = new URL(`/bot${token}/sendMessage`, "https://api.telegram.org").href;
@@ -486,7 +515,8 @@ async function sendTelegramDigestChunks(token, chatIds, headerText, blocks) {
   return sentCount;
 }
 
-// Scans 30 stocks per minute and delivers ALL matched stocks (up to 30 out of 30) to Telegram in the SAME minute
+// Deterministic 1-minute slot scanner: every minute scans its own unique 30-stock slice (83 mins total for all 2,473 NSE stocks)
+// Delivers all matched stocks in that batch (up to 30 out of 30) to Telegram at the same time
 async function runBatch30SameTimeScan(env, baseOrigin = "https://bse-live-news-bot.karuppasamyvadivelsvbt1234.workers.dev", isManualRun = false) {
   const kv = getKv(env);
   const istNow = getIstDate();
@@ -495,35 +525,24 @@ async function runBatch30SameTimeScan(env, baseOrigin = "https://bse-live-news-b
 
   const stocks = await getNseEqMasterList(kv, todayStr, baseOrigin);
   const totalStocks = stocks.length;
+  const totalBatches = Math.ceil(totalStocks / BATCH_SIZE);
 
-  const cursorKey = "nse_batch30_sametime_cursor_idx";
-  const kvExhaustedKey = `nse_batch30_sametime_kvfull_${todayStr}`;
-  const hitsKey = `nse_batch30_sametime_hits_${todayStr}`;
+  // Deterministic slot based on current UTC minute so each minute strictly advances 30 stocks without ever repeating a batch
+  const minuteSlot = Math.floor(Date.now() / 60000);
+  const manualOffset = isManualRun ? Math.floor((Date.now() % 60000) / 3000) : 0;
+  const batchIdx = (minuteSlot + manualOffset) % totalBatches;
 
-  const [cursorRaw, kvFullRaw, hitsRaw] = await Promise.all([
-    getStateValue(cursorKey, kv, baseOrigin),
-    getStateValue(kvExhaustedKey, kv, baseOrigin),
-    getStateValue(hitsKey, kv, baseOrigin),
-  ]);
-
-  let startIdx = 0;
-  if (kvFullRaw) {
-    const slot = isManualRun ? Math.floor(Date.now() / 4000) : Math.floor(Date.now() / 60000);
-    startIdx = (slot * BATCH_SIZE) % totalStocks;
-  } else {
-    startIdx = cursorRaw ? parseInt(cursorRaw, 10) : 0;
-    if (isNaN(startIdx) || startIdx < 0 || startIdx >= totalStocks) startIdx = 0;
-  }
-
+  const startIdx = batchIdx * BATCH_SIZE;
   const endIdx = Math.min(startIdx + BATCH_SIZE, totalStocks);
   const batch = stocks.slice(startIdx, endIdx);
   const nextCursor = endIdx >= totalStocks ? 0 : endIdx;
 
-  // 30 chart subrequests + 1 batch Market Cap subrequest = 31 subrequests total (19 left for news + Telegram!)
-  const [quotes, batchMcapMap] = await Promise.all([
-    Promise.all(batch.map((stock, i) => fetchStockDrawdown(stock.symbol, startIdx + i))),
-    fetchBatchMarketCaps(batch.map((s) => s.symbol)),
-  ]);
+  const hitsKey = `nse_batch30_v4_hits_${todayStr}`;
+  const hitsRaw = await getStateValue(hitsKey, kv, baseOrigin);
+
+  const quotes = await Promise.all(
+    batch.map((stock, i) => fetchStockDrawdown(stock.symbol, startIdx + i))
+  );
 
   let gate1Failed = 0;
   let gate2Failed = 0;
@@ -555,23 +574,38 @@ async function runBatch30SameTimeScan(env, baseOrigin = "https://bse-live-news-b
   const unalertedMatches = passedGate1And2.filter((m) => !alertedSymbols.has(m.stock.symbol));
 
   if (unalertedMatches.length > 0) {
-    const exchangeItems = await fetchExchangeFeeds(); // +2 subrequests (33 used)
+    const exchangeItems = await fetchExchangeFeeds();
     const { token, chatIds } = getTelegramConfig(env);
 
-    // Up to 14 Google News subrequests + 3 Telegram chunk subrequests = max 50 subrequests even if all 30 match!
-    const newsReports = await Promise.all(
-      unalertedMatches.slice(0, MAX_MATCHES_PER_RUN).map((match, idx) =>
-        checkStockMarketNews(match.stock, exchangeItems, idx < 14)
-      )
-    );
+    const targets = unalertedMatches.slice(0, MAX_MATCHES_PER_RUN);
+    const [mcapList, newsReports] = await Promise.all([
+      Promise.all(
+        targets.map((m, idx) =>
+          idx < 8 ? fetchCurrentMarketCapCrores(m.stock.symbol, m.quote.currentPrice) : Promise.resolve(null)
+        )
+      ),
+      Promise.all(
+        targets.map((m, idx) =>
+          checkStockMarketNews(m.stock, exchangeItems, idx < 7)
+        )
+      ),
+    ]);
 
     const telegramBlocks = [];
 
-    for (let i = 0; i < unalertedMatches.length && i < MAX_MATCHES_PER_RUN; i++) {
-      const { stock, quote } = unalertedMatches[i];
+    for (let i = 0; i < targets.length; i++) {
+      const { stock, quote } = targets[i];
+      const currentMcapCr = mcapList[i];
       const newsReport = newsReports[i];
 
-      const currentMcapCr = batchMcapMap.get(stock.symbol) || null;
+      const symLockKey = `nse_batch30_v4_sent_${todayStr}_${stock.symbol}`;
+      const alreadySent = await getStateValue(symLockKey, kv, baseOrigin);
+      if (alreadySent) {
+        alertedSymbols.add(stock.symbol);
+        continue;
+      }
+      await setStateValue(symLockKey, timeStrIST, 172800, kv, baseOrigin, true);
+
       const currentCapCategory = getMarketCapCategory(currentMcapCr);
       const currentMcapFormatted = formatMarketCap(currentMcapCr);
       const prevTop = computePrevTopMarketCap(currentMcapCr, quote.currentPrice, quote.allTimeHigh);
@@ -618,17 +652,11 @@ async function runBatch30SameTimeScan(env, baseOrigin = "https://bse-live-news-b
 
     if (telegramBlocks.length > 0 && token && chatIds.length > 0) {
       const header =
-        `🚨 <b>NSE BATCH-30 SAME-TIME HITS (${telegramBlocks.length} Matched | ${timeStrIST} IST)</b>\n` +
+        `🚨 <b>NSE BATCH-30 SAME-TIME HITS (${telegramBlocks.length} Matched | Batch ${batchIdx + 1}/${totalBatches} | ${timeStrIST} IST)</b>\n` +
         `Rule: Drawdown &lt;= -90% | CMP &gt; ₹20`;
       await sendTelegramDigestChunks(token, chatIds, header, telegramBlocks);
       newAlertsSent = telegramBlocks.length;
     }
-  }
-
-  // Always advance immediately to next 30 stocks since all matches in this batch were delivered together
-  const kvSaved = await setStateValue(cursorKey, String(nextCursor), 172800, kv, baseOrigin, true);
-  if (kv && !kvSaved && !kvFullRaw) {
-    await setStateValue(kvExhaustedKey, "1", 86400, null, baseOrigin, false);
   }
 
   if (hitsUpdated) {
@@ -637,9 +665,10 @@ async function runBatch30SameTimeScan(env, baseOrigin = "https://bse-live-news-b
 
   return {
     status: "executed",
-    mode: "BATCH_30_ALL_MATCHED_SAME_TIME_TELEGRAM",
+    mode: "BATCH_30_DETERMINISTIC_1MIN_V4",
     dateIST: todayStr,
     timeIST: timeStrIST,
+    batchNumber: `${batchIdx + 1} of ${totalBatches}`,
     activeEqStocksCount: totalStocks,
     scannedRange: `${startIdx}-${endIdx - 1} of ${totalStocks}`,
     symbolsInBatch: batch.map((s) => s.symbol),
@@ -676,7 +705,7 @@ export default {
       }
 
       if (url.pathname === "/hits") {
-        const hitsRaw = await getStateValue(`nse_batch30_sametime_hits_${todayStr}`, kv, baseOrigin);
+        const hitsRaw = await getStateValue(`nse_batch30_v4_hits_${todayStr}`, kv, baseOrigin);
         const hits = hitsRaw ? JSON.parse(hitsRaw) : [];
         return Response.json({
           dateIST: todayStr,
@@ -691,17 +720,14 @@ export default {
         if (!sym) {
           return Response.json({ error: "Provide ?symbol=SAMMAANCAP" }, { status: 400 });
         }
-        const [quote, mcapMap] = await Promise.all([
-          fetchStockDrawdown(sym, 0),
-          fetchBatchMarketCaps([sym]),
-        ]);
+        const quote = await fetchStockDrawdown(sym, 0);
         if (!quote) {
           return Response.json({ symbol: sym, error: "Quote unavailable on Yahoo Finance (.NS)" }, { status: 404 });
         }
 
         const passGate1 = quote.drawdownPct <= MIN_DRAWDOWN_PCT;
         const passGate2 = quote.currentPrice > MIN_CURRENT_PRICE;
-        const currentMcapCr = mcapMap.get(sym) || null;
+        const currentMcapCr = await fetchCurrentMarketCapCrores(sym, quote.currentPrice);
         const currentCapCategory = getMarketCapCategory(currentMcapCr);
         const currentMcapFormatted = formatMarketCap(currentMcapCr);
         const prevTop = computePrevTopMarketCap(currentMcapCr, quote.currentPrice, quote.allTimeHigh);
@@ -732,33 +758,28 @@ export default {
         });
       }
 
-      if (url.pathname === "/reset") {
-        await setStateValue("nse_batch30_sametime_cursor_idx", "0", 172800, kv, baseOrigin, true);
-        return Response.json({ status: "cursor_reset_to_0" });
-      }
-
       if (url.pathname === "/status") {
-        const cursor = (await getStateValue("nse_batch30_sametime_cursor_idx", kv, baseOrigin)) || "0";
-        const hitsRaw = await getStateValue(`nse_batch30_sametime_hits_${todayStr}`, kv, baseOrigin);
+        const minuteSlot = Math.floor(Date.now() / 60000);
+        const batchIdx = minuteSlot % 83;
+        const hitsRaw = await getStateValue(`nse_batch30_v4_hits_${todayStr}`, kv, baseOrigin);
         const hitsCount = hitsRaw ? JSON.parse(hitsRaw).length : 0;
         return Response.json({
           status: "ok",
-          mode: "BATCH_30_ALL_MATCHED_SAME_TIME_TELEGRAM",
+          mode: "BATCH_30_DETERMINISTIC_1MIN_V4",
           currentIST: istNow.toISOString().replace("T", " ").slice(0, 19),
           batchSizePerMinute: BATCH_SIZE,
-          maxTelegramHitsAtSameTime: MAX_MATCHES_PER_RUN,
+          currentBatchSlot: `${batchIdx + 1} of 83`,
           gate1Rule: `Drawdown <= ${MIN_DRAWDOWN_PCT}%`,
           gate2Rule: `Current Price > ₹${MIN_CURRENT_PRICE}`,
           marketCapDisplay: "Current MCap + Prev Top MCap (ATH) with LARGE CAP / MID CAP / SMALL CAP",
           gate3Rule: "48h Unblocked Exchange + Market News (🟢 GOOD / 🔴 BAD / 🟡 MARKET / ⚪ NO NEWS)",
-          currentCursor: Number(cursor),
           totalHitsToday: hitsCount,
         });
       }
 
       return new Response(
-        `NSE Batch-30 Same-Time Telegram Scanner Active (30 stocks/min | Delivers up to 30 matched stocks at the same time | Drawdown <= -90% | CMP > ₹20).
-Endpoints: /run | /hits | /check?symbol=SAMMAANCAP | /status | /reset`,
+        `NSE Batch-30 Deterministic 1-Min Same-Time Telegram Scanner Active (30 stocks/min | 83-min full NSE sweep | Drawdown <= -90% | CMP > ₹20).
+Endpoints: /run | /hits | /check?symbol=SAMMAANCAP | /status`,
         { status: 200, headers: { "Content-Type": "text/plain" } }
       );
     } catch (err) {
