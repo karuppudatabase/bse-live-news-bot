@@ -1,10 +1,10 @@
-const NSE_EQUITY_CSV_URL = "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv";
-const BSE_XML_URL = "https://www.bseindia.com/data/xml/announcements.xml";
-const NSE_RSS_URL = "https://nsearchives.nseindia.com/content/RSS/Online_announcements.xml";
+const NSE_EQUITY_CSV_URL = new URL("/content/equities/EQUITY_L.csv", "https://nsearchives.nseindia.com").href;
+const BSE_XML_URL = new URL("/data/xml/announcements.xml", "https://www.bseindia.com").href;
+const NSE_RSS_URL = new URL("/content/RSS/Online_announcements.xml", "https://nsearchives.nseindia.com").href;
 
 // Strict 3-Gate Thresholds
 const MIN_DRAWDOWN_PCT = -90.0; // Gate 1: Must be -90.0% or lower from ATH
-const MIN_CURRENT_PRICE = 50.0; // Gate 2: Current price must be strictly above ₹50
+const MIN_CURRENT_PRICE = 20.0; // Gate 2: Current price must be strictly above ₹20
 
 // Maximum safe batch size on Cloudflare Free Plan (46 Yahoo calls + 4 news/telegram calls = 50 subrequest cap)
 const BATCH_SIZE = 46;
@@ -16,6 +16,50 @@ function getIstDate() {
 
 function getKv(env) {
   return env.MARKET_KV || env.NEWS_KV;
+}
+
+// Unlimited Free-Tier Cache API storage for cursor & daily hits (avoids 1,000 KV writes/day limit)
+async function getStateValue(key, kv = null) {
+  try {
+    const cache = caches.default;
+    const cacheUrl = new URL(`https://state.internal/${encodeURIComponent(key)}`);
+    const cached = await cache.match(cacheUrl);
+    if (cached) {
+      return await cached.text();
+    }
+  } catch (e) {}
+
+  if (kv) {
+    try {
+      return await kv.get(key);
+    } catch (e) {}
+  }
+  return null;
+}
+
+async function setStateValue(key, value, ttlSeconds = 172800, kv = null) {
+  const strVal = String(value);
+  try {
+    const cache = caches.default;
+    const cacheUrl = new URL(`https://state.internal/${encodeURIComponent(key)}`);
+    await cache.put(
+      cacheUrl,
+      new Response(strVal, {
+        headers: {
+          "Content-Type": "text/plain",
+          "Cache-Control": `public, max-age=${ttlSeconds}`,
+        },
+      })
+    );
+  } catch (e) {}
+
+  if (kv) {
+    try {
+      await kv.put(key, strVal, { expirationTtl: ttlSeconds });
+    } catch (e) {
+      // Silently ignore if daily 1,000 KV write quota is full; Cache API already persisted it
+    }
+  }
 }
 
 function getTelegramConfig(env) {
@@ -83,12 +127,12 @@ function extractLink(block) {
   return hrefMatch ? decodeXmlEntities(hrefMatch[1]) : "";
 }
 
-// Fetch & cache all active NSE EQ-series stocks once per day (with permanent fallback)
+// Fetch & cache all active NSE EQ-series stocks once per day
 async function getNseEqMasterList(kv, todayStr) {
   const kvKey = `nse_eq_symbols_${todayStr}`;
   const fallbackKey = "nse_eq_symbols_latest";
 
-  const cachedRaw = await kv.get(kvKey);
+  const cachedRaw = await getStateValue(kvKey, kv);
   if (cachedRaw) {
     return JSON.parse(cachedRaw);
   }
@@ -125,17 +169,15 @@ async function getNseEqMasterList(kv, todayStr) {
       if (stocks.length > 100) {
         const payload = JSON.stringify(stocks);
         await Promise.all([
-          kv.put(kvKey, payload, { expirationTtl: 172800 }),
-          kv.put(fallbackKey, payload),
+          setStateValue(kvKey, payload, 172800, kv),
+          setStateValue(fallbackKey, payload, 604800, kv),
         ]);
         return stocks;
       }
     }
-  } catch (e) {
-    // Fall back to cached master list below
-  }
+  } catch (e) {}
 
-  const fallbackRaw = await kv.get(fallbackKey);
+  const fallbackRaw = await getStateValue(fallbackKey, kv);
   if (fallbackRaw) {
     return JSON.parse(fallbackRaw);
   }
@@ -219,6 +261,13 @@ function classifySentimentUnblocked(title, description = "") {
   return "🟡 MARKET NEWS";
 }
 
+function isWithinLastTwoDays(pubDateStr) {
+  if (!pubDateStr) return true;
+  const ts = Date.parse(pubDateStr);
+  if (isNaN(ts)) return true;
+  return Date.now() - ts <= 48 * 60 * 60 * 1000;
+}
+
 async function fetchXmlFeed(url, sourceLabel, referer) {
   try {
     const sep = url.includes("?") ? "&" : "?";
@@ -257,12 +306,13 @@ async function fetchExchangeFeeds() {
   return [...bseItems, ...nseItems];
 }
 
-// Gate 3: Check ALL exchange & market news for a stock (zero filtering; reports NO NEWS if none found)
+// Gate 3: Check today & past 2 days exchange & market news (explicitly reports NO NEWS if empty)
 async function checkStockMarketNews(stock, exchangeItems) {
   const matchedNews = [];
   const symRegex = new RegExp(`\\b${stock.symbol}\\b`, "i");
 
   for (const item of exchangeItems) {
+    if (!isWithinLastTwoDays(item.pubDate)) continue;
     const combined = `${item.title} ${item.description}`;
     const normTitle = normalizeText(item.title);
     const isMatch =
@@ -280,13 +330,14 @@ async function checkStockMarketNews(stock, exchangeItems) {
     }
   }
 
-  // Also check Google News India RSS for broader market news
-  const gnewsQuery = encodeURIComponent(`"${stock.name}" OR "${stock.symbol}" share price news`);
+  // Google News India RSS restricted to past 2 days (when:2d)
+  const gnewsQuery = encodeURIComponent(`("${stock.name}" OR "${stock.symbol}") share price news when:2d`);
   const gnewsUrl = `https://news.google.com/rss/search?q=${gnewsQuery}&hl=en-IN&gl=IN&ceid=IN:en`;
   const gnewsItems = await fetchXmlFeed(gnewsUrl, "MARKET-NEWS", null);
 
   const seenTitles = new Set(matchedNews.map((n) => normalizeText(n.title).slice(0, 40)));
   for (const item of gnewsItems.slice(0, 5)) {
+    if (!isWithinLastTwoDays(item.pubDate)) continue;
     const key = normalizeText(item.title).slice(0, 40);
     if (key && seenTitles.has(key)) continue;
     if (key) seenTitles.add(key);
@@ -319,7 +370,7 @@ async function checkStockMarketNews(stock, exchangeItems) {
 
 async function sendTelegramAlert(token, chatIds, text) {
   let sent = 0;
-  const tgUrl = `https://api.telegram.org/bot${token}/sendMessage`;
+  const tgUrl = new URL(`/bot${token}/sendMessage`, "https://api.telegram.org").href;
   for (const chatId of chatIds) {
     const resp = await fetch(tgUrl, {
       method: "POST",
@@ -336,13 +387,9 @@ async function sendTelegramAlert(token, chatIds, text) {
   return sent;
 }
 
-// Strict 3-Gate Sequential Scanner (46 stocks/min)
+// Strict 3-Gate Sequential Scanner (46 stocks/min, CMP > ₹20, Drawdown <= -90%)
 async function runStrictThreeGateScan(env, customBatchSize = null) {
   const kv = getKv(env);
-  if (!kv) {
-    return { error: "Missing KV binding. Bind MARKET_KV or NEWS_KV in Cloudflare settings." };
-  }
-
   const istNow = getIstDate();
   const todayStr = istNow.toISOString().slice(0, 10).replace(/-/g, "");
   const timeStrIST = istNow.toISOString().slice(11, 19);
@@ -350,10 +397,13 @@ async function runStrictThreeGateScan(env, customBatchSize = null) {
   const stocks = await getNseEqMasterList(kv, todayStr);
   const totalStocks = stocks.length;
 
-  const cursorKey = "strict3gate_cursor_idx";
-  const hitsKey = `strict3gate_hits_${todayStr}`;
+  const cursorKey = "strict3gate_v4_cursor_idx";
+  const hitsKey = `strict3gate_v4_hits_${todayStr}`;
 
-  const [cursorRaw, hitsRaw] = await Promise.all([kv.get(cursorKey), kv.get(hitsKey)]);
+  const [cursorRaw, hitsRaw] = await Promise.all([
+    getStateValue(cursorKey, kv),
+    getStateValue(hitsKey, kv),
+  ]);
 
   let startIdx = cursorRaw ? parseInt(cursorRaw, 10) : 0;
   if (isNaN(startIdx) || startIdx < 0 || startIdx >= totalStocks) startIdx = 0;
@@ -382,7 +432,7 @@ async function runStrictThreeGateScan(env, customBatchSize = null) {
       continue;
     }
 
-    // GATE 2: Current price must be strictly above ₹50.0
+    // GATE 2: Current price must be strictly above ₹20.0
     if (q.currentPrice <= MIN_CURRENT_PRICE) {
       gate2Failed++;
       continue;
@@ -400,14 +450,13 @@ async function runStrictThreeGateScan(env, customBatchSize = null) {
   const unalertedMatches = passedGate1And2.filter((m) => !alertedSymbols.has(m.stock.symbol));
 
   if (unalertedMatches.length > 0) {
-    // 2 subrequests (BSE + NSE) + 2 subrequests per match (GNews + Telegram) = 4 subrequests -> total 50 max
     const exchangeItems = await fetchExchangeFeeds();
     const { token, chatIds } = getTelegramConfig(env);
 
     for (const match of unalertedMatches.slice(0, MAX_MATCHES_PER_RUN)) {
       const { stock, quote } = match;
 
-      // GATE 3: Check unblocked market & exchange news (explicitly reports NO NEWS if empty)
+      // GATE 3: Check today & past 2 days unblocked news (explicitly reports NO NEWS if empty)
       const newsReport = await checkStockMarketNews(stock, exchangeItems);
 
       const hitRecord = {
@@ -438,14 +487,14 @@ async function runStrictThreeGateScan(env, customBatchSize = null) {
                     }`
                 )
                 .join("\n")
-            : "• <b>⚪ NO NEWS</b> — No recent exchange or market news found.";
+            : "• <b>⚪ NO NEWS</b> — No news in the past 2 days.";
 
         const msg =
-          `📉 <b>NSE -90%+ & ₹50+ ALERT (${quote.drawdownPct}%)</b>\n` +
+          `📉 <b>NSE -90%+ & ₹20+ ALERT (${quote.drawdownPct}%)</b>\n` +
           `🏢 <b>${stock.name}</b> (<code>${stock.symbol}</code>)\n` +
           `💰 <b>CMP:</b> ₹${quote.currentPrice} | <b>ATH:</b> ₹${quote.allTimeHigh}\n` +
           `🕒 ${timeStrIST} IST\n\n` +
-          `📰 <b>News Status:</b> ${newsReport.overallNewsStatus}\n` +
+          `📰 <b>News Status (48h):</b> ${newsReport.overallNewsStatus}\n` +
           `${newsLines}`;
 
         const sent = await sendTelegramAlert(token, chatIds, msg);
@@ -458,22 +507,15 @@ async function runStrictThreeGateScan(env, customBatchSize = null) {
   const deferredMoreMatches = unalertedMatches.length > MAX_MATCHES_PER_RUN;
   const finalCursor = deferredMoreMatches ? startIdx : nextCursor;
 
-  const kvWrites = [];
-  // Throttle cursor KV writes to every 2 batches (~725 writes/day at 1-min cron) unless a hit occurred or cycle wrapped
-  const shouldSaveCursor = hitsUpdated || finalCursor === 0 || Math.floor(startIdx / batchSize) % 2 === 0;
-  if (shouldSaveCursor) {
-    kvWrites.push(kv.put(cursorKey, String(finalCursor)));
-  }
+  // Always save cursor to Cache API (unlimited free writes) + KV fallback
+  await setStateValue(cursorKey, String(finalCursor), 172800, kv);
   if (hitsUpdated) {
-    kvWrites.push(kv.put(hitsKey, JSON.stringify(existingHits), { expirationTtl: 172800 }));
-  }
-  if (kvWrites.length > 0) {
-    await Promise.all(kvWrites);
+    await setStateValue(hitsKey, JSON.stringify(existingHits), 172800, kv);
   }
 
   return {
     status: "executed",
-    mode: "STRICT_3_GATE_MAXBATCH_46",
+    mode: "STRICT_3_GATE_MAXBATCH_46_CMP20",
     dateIST: todayStr,
     timeIST: timeStrIST,
     activeEqStocksCount: totalStocks,
@@ -481,7 +523,7 @@ async function runStrictThreeGateScan(env, customBatchSize = null) {
     cursorNext: finalCursor,
     deferredForSubrequestSafety: deferredMoreMatches,
     gate1FailedAboveMinus90: gate1Failed,
-    gate2FailedBelowOrEqual50: gate2Failed,
+    gate2FailedBelowOrEqual20: gate2Failed,
     passedGate1And2Count: passedGate1And2.length,
     newTelegramAlertsSent: newAlertsSent,
     totalHitsToday: existingHits.length,
@@ -510,12 +552,11 @@ export default {
     }
 
     if (url.pathname === "/hits") {
-      if (!kv) return Response.json({ error: "Missing KV binding" }, { status: 500 });
-      const hitsRaw = await kv.get(`strict3gate_hits_${todayStr}`);
+      const hitsRaw = await getStateValue(`strict3gate_v4_hits_${todayStr}`, kv);
       const hits = hitsRaw ? JSON.parse(hitsRaw) : [];
       return Response.json({
         dateIST: todayStr,
-        rule: "Gate 1: Drawdown <= -90% | Gate 2: CMP > ₹50 | Gate 3: Unblocked News",
+        rule: "Gate 1: Drawdown <= -90% | Gate 2: CMP > ₹20 | Gate 3: 48h Unblocked News",
         totalHitsToday: hits.length,
         hits,
       });
@@ -547,37 +588,36 @@ export default {
         symbol: sym,
         quote,
         gate1PassMinus90OrLower: passGate1,
-        gate2PassAbove50: passGate2,
+        gate2PassAbove20: passGate2,
         passedAllPriceGates: passGate1 && passGate2,
         newsReport: newsReport || "Skipped Gate 3 because Gate 1 or Gate 2 did not pass",
       });
     }
 
     if (url.pathname === "/reset") {
-      if (!kv) return Response.json({ error: "Missing KV binding" }, { status: 500 });
-      await kv.put("strict3gate_cursor_idx", "0");
+      await setStateValue("strict3gate_v4_cursor_idx", "0", 172800, kv);
       return Response.json({ status: "cursor_reset_to_0" });
     }
 
     if (url.pathname === "/status") {
-      const cursor = kv ? (await kv.get("strict3gate_cursor_idx")) || "0" : "NO_KV";
-      const hitsRaw = kv ? await kv.get(`strict3gate_hits_${todayStr}`) : null;
+      const cursor = (await getStateValue("strict3gate_v4_cursor_idx", kv)) || "0";
+      const hitsRaw = await getStateValue(`strict3gate_v4_hits_${todayStr}`, kv);
       const hitsCount = hitsRaw ? JSON.parse(hitsRaw).length : 0;
       return Response.json({
         status: "ok",
-        mode: "STRICT_3_GATE_MAXBATCH_46",
+        mode: "STRICT_3_GATE_MAXBATCH_46_CMP20",
         currentIST: istNow.toISOString().replace("T", " ").slice(0, 19),
         batchSizePerMinute: BATCH_SIZE,
         gate1Rule: `Drawdown <= ${MIN_DRAWDOWN_PCT}%`,
         gate2Rule: `Current Price > ₹${MIN_CURRENT_PRICE}`,
-        gate3Rule: "Unblocked Exchange + Market News (explicitly shows ⚪ NO NEWS if empty)",
+        gate3Rule: "48h Unblocked Exchange + Market News (explicitly shows ⚪ NO NEWS if empty)",
         currentCursor: Number(cursor),
         totalHitsToday: hitsCount,
       });
     }
 
     return new Response(
-      `NSE Strict 3-Gate MaxBatch (46/min) Worker Active.\nGate 1: Drawdown <= -90% | Gate 2: CMP > ₹50 | Gate 3: Unblocked News (🟢 GOOD / 🔴 BAD / 🟡 MARKET / ⚪ NO NEWS)\nEndpoints: /run | /hits | /check?symbol=HUBTOWN | /status | /reset`,
+      `NSE Strict 3-Gate MaxBatch (46/min | CMP > ₹20) Worker Active.\nGate 1: Drawdown <= -90% | Gate 2: CMP > ₹20 | Gate 3: 48h Unblocked News (🟢 GOOD / 🔴 BAD / 🟡 MARKET / ⚪ NO NEWS)\nEndpoints: /run | /hits | /check?symbol=HUBTOWN | /status | /reset`,
       { status: 200, headers: { "Content-Type": "text/plain" } }
     );
   },
