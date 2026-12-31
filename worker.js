@@ -30,7 +30,7 @@ const ALLOWED_KEYWORDS = [
   "security",
 ];
 
-// Specific suspended, SME, or ETF scrips/symbols to always ignore
+// Specific suspended, SME, or ETF/MF scrips/symbols to always ignore
 const BLOCKED_SCRIPS = [
   "533400",
   "FCONSUMER",
@@ -38,19 +38,25 @@ const BLOCKED_SCRIPS = [
   "DYNAMIC",
   "DYNAMIC SERVICES",
   "544846",
+  "534673",
 ];
 
 // Restricted / Surveillance / SME / Z-group suffixes to block if present in text
 const BLOCKED_SERIES_REGEX = /-(BE|BZ|BL|BT|SM|ST|SZ|IT|Z)\b/i;
 
-// ETF / Mutual Fund / Index Fund / REIT / InvIT / Gold / Silver fund patterns to block
-const BLOCKED_INSTRUMENT_REGEX = /\b(ETF|ETFS|MUTUAL FUND|INDEX FUND|FOF|FUND OF FUNDS|LIQUIDBEES|GOLD BEES|SILVER BEES|NIFTY BEES|BANK BEES|REIT|INVIT|AMC)\b/i;
+// ETF / Mutual Fund / Fixed Term Plan / Index Fund / REIT / InvIT / Scheme patterns to block
+const BLOCKED_INSTRUMENT_REGEX = /\b(ETF|ETFS|MUTUAL FUND|FIXED TERM PLAN|FIXED MATURITY PLAN|FMP|INDEX FUND|FOF|FUND OF FUNDS|LIQUIDBEES|GOLD BEES|SILVER BEES|NIFTY BEES|BANK BEES|REIT|INVIT|AMC|SCHEME|DIRECT PLAN|REGULAR PLAN|GROWTH OPTION|DIVIDEND PAYOUT|DIVIDEND REINVESTMENT|IDCW)\b/i;
 
-// Noise, ETF NAV, & insolvency phrases blocked even if they contain an allowed word
+// Noise, ETF/MF NAV, & insolvency phrases blocked even if they contain an allowed word
 const BLOCKED_PHRASES = [
   "nav as on",
+  "nav as of",
   "daily nav",
   "net asset value",
+  "fixed term plan",
+  "fixed maturity plan",
+  "dividend payout",
+  "dividend reinvestment",
   "scheme information document",
   "statement of additional information",
   "key information memorandum",
@@ -244,9 +250,9 @@ function isTradableEquity(title, description, source, eqMaster) {
     return { valid: false, reason: "blocked_scrip" };
   }
 
-  // Block ETFs, Mutual Funds, Index Funds, REITs, InvITs
+  // Block ETFs, Mutual Funds, Fixed Term Plans, Index Funds, REITs, InvITs
   if (BLOCKED_INSTRUMENT_REGEX.test(upperCombined)) {
-    return { valid: false, reason: "blocked_etf_or_fund" };
+    return { valid: false, reason: "blocked_etf_or_mutual_fund" };
   }
 
   if (BLOCKED_SERIES_REGEX.test(upperCombined)) {
@@ -285,7 +291,7 @@ function classifyFiling(title, description, source = "BSE", eqMaster = null) {
   const text = `${title} ${description}`.toLowerCase();
 
   if (BLOCKED_PHRASES.some((phrase) => text.includes(phrase))) {
-    return { allowed: false, reason: "blocked_noise_or_insolvency" };
+    return { allowed: false, reason: "blocked_noise_or_nav" };
   }
 
   const matchedKeywords = ALLOWED_KEYWORDS.filter((kw) => text.includes(kw));
