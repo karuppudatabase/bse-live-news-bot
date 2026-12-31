@@ -7,7 +7,7 @@ const NSE_GNEWS_RSS_URL = new URL(
 ).href;
 
 // Corporate catalyst keywords whitelist
-// (Excluded: M&A, Demergers, Joint Ventures, Fundraising, QIP, Rights Issue, Preferential, Allotment, Security)
+// (Excluded: M&A, Demergers, Joint Ventures, Fundraising, QIP, Rights Issue, Preferential, Allotment, Security, Promoter/Insider, Orders/Contracts)
 const ALLOWED_KEYWORDS = [
   "result",
   "results",
@@ -23,11 +23,6 @@ const ALLOWED_KEYWORDS = [
   "split",
   "sub-division",
   "buyback",
-  "order",
-  "contract",
-  "award",
-  "letter of award",
-  "loa",
   "capex",
   "capacity",
   "commissioning",
@@ -35,12 +30,6 @@ const ALLOWED_KEYWORDS = [
   "usfda",
   "approval",
   "launch",
-  "7(2)",
-  "29(2)",
-  "insider",
-  "promoter",
-  "pit regulation",
-  "pit regulations",
   "bulk deal",
   "block deal",
   "surveillance",
@@ -325,20 +314,12 @@ function classifyFiling(title, description, source = "BSE", eqMaster = null) {
     "sebi order",
     "show cause",
     "suspension",
-    "disposal",
-    "sale of shares",
-    "sold shares",
-    "pledge creation",
-    "creation of pledge",
-    "invocation of pledge",
     "asm",
     "gsm",
     "additional surveillance",
     "graded surveillance",
     "strike",
     "shutdown",
-    "termination of contract",
-    "cancellation of order",
   ];
 
   const goodSignals = [
@@ -353,11 +334,6 @@ function classifyFiling(title, description, source = "BSE", eqMaster = null) {
     "split",
     "sub-division",
     "buyback",
-    "order",
-    "contract",
-    "award",
-    "letter of award",
-    "loa",
     "capex",
     "capacity",
     "commissioning",
@@ -365,9 +341,6 @@ function classifyFiling(title, description, source = "BSE", eqMaster = null) {
     "usfda",
     "approval",
     "launch",
-    "release of pledge",
-    "purchase",
-    "acquisition of shares",
   ];
 
   const isBad = badSignals.some((sig) => text.includes(sig));
@@ -384,17 +357,7 @@ function classifyFiling(title, description, source = "BSE", eqMaster = null) {
 
   // Categorize specific news type
   let categoryLabel = "CORPORATE EVENT";
-  if (text.includes("7(2)") || text.includes("29(2)") || text.includes("insider") || text.includes("promoter") || text.includes("pit regulation")) {
-    if (text.includes("disposal") || text.includes("sale") || text.includes("sold") || text.includes("pledge creation")) {
-      sentimentPrefix = "🔴 BAD NEWS";
-      categoryLabel = "INSIDER / PROMOTER SELLING";
-    } else if (text.includes("release of pledge") || text.includes("acquisition") || text.includes("purchase") || text.includes("bought")) {
-      sentimentPrefix = "🟢 GOOD NEWS";
-      categoryLabel = "PROMOTER / INSIDER BUYING";
-    } else {
-      categoryLabel = "PROMOTER / SHAREHOLDING DISCLOSURE";
-    }
-  } else if (text.includes("bulk deal") || text.includes("block deal")) {
+  if (text.includes("bulk deal") || text.includes("block deal")) {
     categoryLabel = "BULK / BLOCK DEAL";
   } else if (text.includes("surveillance") || text.includes("circuit") || text.includes("asm") || text.includes("gsm")) {
     sentimentPrefix = "🔴 BAD NEWS";
@@ -412,9 +375,6 @@ function classifyFiling(title, description, source = "BSE", eqMaster = null) {
   } else if (text.includes("buyback")) {
     sentimentPrefix = "🟢 GOOD NEWS";
     categoryLabel = "SHARE BUYBACK";
-  } else if (text.includes("order") || text.includes("contract") || text.includes("award") || text.includes("letter of award") || text.includes("loa")) {
-    sentimentPrefix = "🟢 GOOD NEWS";
-    categoryLabel = "ORDER / CONTRACT WIN";
   } else if (text.includes("capex") || text.includes("capacity") || text.includes("commissioning") || text.includes("commercial production") || text.includes("usfda") || text.includes("approval") || text.includes("launch")) {
     sentimentPrefix = "🟢 GOOD NEWS";
     categoryLabel = "EXPANSION / REGULATORY APPROVAL";
@@ -707,7 +667,7 @@ export default {
     }
 
     return new Response(
-      `BSE/NSE Corporate News Telegram Worker is active.\nPrefixes: 🟢 GOOD NEWS | 🔴 BAD NEWS | 🟡 CATALYST NEWS\nCategories: Results, Credit Ratings, Dividends, Bonus/Split, Buybacks, Orders, Capex/USFDA, Promoter/Insider 7(2)/29(2), Bulk/Block Deals, Surveillance\nEndpoints: /status | /history | /seed | /run | /debug`,
+      `BSE/NSE Corporate News Telegram Worker is active.\nPrefixes: 🟢 GOOD NEWS | 🔴 BAD NEWS | 🟡 CATALYST NEWS\nCategories: Results, Credit Ratings, Dividends, Bonus/Split, Buybacks, Capex/USFDA, Bulk/Block Deals, Surveillance\nEndpoints: /status | /history | /seed | /run | /debug`,
       { status: 200, headers: { "Content-Type": "text/plain" } }
     );
   },
