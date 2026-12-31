@@ -6,28 +6,49 @@ const NSE_GNEWS_RSS_URL = new URL(
   "https://news.google.com"
 ).href;
 
-// Strict whitelist: ALL selected corporate catalyst keywords
+// Corporate catalyst keywords whitelist
+// (Excluded: M&A, Demergers, Joint Ventures, Fundraising, QIP, Rights Issue, Preferential, Allotment, Security)
 const ALLOWED_KEYWORDS = [
   "result",
   "results",
   "financial",
+  "revenue",
+  "profit",
+  "loss",
+  "rating",
+  "credit rating",
   "dividend",
   "devident",
   "bonus",
-  "event",
-  "events",
   "split",
-  "announcement",
-  "report",
-  "revenue",
-  "profit",
+  "sub-division",
+  "buyback",
   "order",
   "contract",
   "award",
-  "buyback",
-  "acquisition",
-  "merger",
-  "security",
+  "letter of award",
+  "loa",
+  "capex",
+  "capacity",
+  "commissioning",
+  "commercial production",
+  "usfda",
+  "approval",
+  "launch",
+  "7(2)",
+  "29(2)",
+  "insider",
+  "promoter",
+  "pit regulation",
+  "pit regulations",
+  "bulk deal",
+  "block deal",
+  "surveillance",
+  "circuit",
+  "event",
+  "events",
+  "announcement",
+  "report",
 ];
 
 // Specific suspended, SME, or ETF/MF scrips/symbols to always ignore
@@ -47,7 +68,7 @@ const BLOCKED_SERIES_REGEX = /-(BE|BZ|BL|BT|SM|ST|SZ|IT|Z)\b/i;
 // ETF / Mutual Fund / Fixed Term Plan / Index Fund / REIT / InvIT / Scheme patterns to block
 const BLOCKED_INSTRUMENT_REGEX = /\b(ETF|ETFS|MUTUAL FUND|FIXED TERM PLAN|FIXED MATURITY PLAN|FMP|INDEX FUND|FOF|FUND OF FUNDS|LIQUIDBEES|GOLD BEES|SILVER BEES|NIFTY BEES|BANK BEES|REIT|INVIT|AMC|SCHEME|DIRECT PLAN|REGULAR PLAN|GROWTH OPTION|DIVIDEND PAYOUT|DIVIDEND REINVESTMENT|IDCW)\b/i;
 
-// Noise, ETF/MF NAV, & insolvency phrases blocked even if they contain an allowed word
+// Routine compliance noise, ETF/MF NAV, & insolvency phrases blocked even if they contain an allowed word
 const BLOCKED_PHRASES = [
   "nav as on",
   "nav as of",
@@ -91,27 +112,16 @@ function getIstDate() {
   return new Date(Date.now() + 5.5 * 60 * 60 * 1000);
 }
 
-function getTelegramTargets(env) {
-  const targets = [];
-  if (env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID) {
-    const ids = String(env.TELEGRAM_CHAT_ID)
-      .split(",")
-      .map((id) => id.trim())
-      .filter(Boolean);
-    for (const chatId of ids) {
-      targets.push({ token: String(env.TELEGRAM_BOT_TOKEN).trim(), chatId });
-    }
-  }
-  if (env.TELEGRAM_BOT_TOKEN_2 && env.TELEGRAM_CHAT_ID_2) {
-    const ids2 = String(env.TELEGRAM_CHAT_ID_2)
-      .split(",")
-      .map((id) => id.trim())
-      .filter(Boolean);
-    for (const chatId of ids2) {
-      targets.push({ token: String(env.TELEGRAM_BOT_TOKEN_2).trim(), chatId });
-    }
-  }
-  return targets;
+// Single bot token supporting one or multiple comma-separated Chat IDs
+function getTelegramConfig(env) {
+  const token = env.TELEGRAM_BOT_TOKEN ? String(env.TELEGRAM_BOT_TOKEN).trim() : "";
+  const chatIds = env.TELEGRAM_CHAT_ID
+    ? String(env.TELEGRAM_CHAT_ID)
+        .split(",")
+        .map((id) => id.trim())
+        .filter(Boolean)
+    : [];
+  return { token, chatIds };
 }
 
 function normalizeCompanyName(raw) {
@@ -250,7 +260,6 @@ function isTradableEquity(title, description, source, eqMaster) {
     return { valid: false, reason: "blocked_scrip" };
   }
 
-  // Block ETFs, Mutual Funds, Fixed Term Plans, Index Funds, REITs, InvITs
   if (BLOCKED_INSTRUMENT_REGEX.test(upperCombined)) {
     return { valid: false, reason: "blocked_etf_or_mutual_fund" };
   }
@@ -299,24 +308,120 @@ function classifyFiling(title, description, source = "BSE", eqMaster = null) {
     return { allowed: false, reason: "no_allowed_keyword" };
   }
 
-  let badge = "📅 CORPORATE EVENT";
-  if (text.includes("result") || text.includes("financial") || text.includes("revenue") || text.includes("profit")) {
-    badge = "📊 FINANCIAL RESULTS";
-  } else if (text.includes("dividend") || text.includes("devident")) {
-    badge = "💰 DIVIDEND UPDATE";
-  } else if (text.includes("bonus") || text.includes("split") || text.includes("sub-division")) {
-    badge = "🎁 BONUS / STOCK SPLIT";
-  } else if (text.includes("buyback")) {
-    badge = "🔄 SHARE BUYBACK";
-  } else if (text.includes("order") || text.includes("contract") || text.includes("award")) {
-    badge = "🏆 ORDER / CONTRACT WIN";
-  } else if (text.includes("acquisition") || text.includes("merger")) {
-    badge = "🤝 ACQUISITION / MERGER";
-  } else if (text.includes("security")) {
-    badge = "🔐 SECURITY / CAPITAL UPDATE";
+  // Determine Good News vs Bad News vs Neutral Catalyst right in front
+  const badSignals = [
+    "net loss",
+    "loss widens",
+    "incurred loss",
+    "loss of",
+    "decline",
+    "downgrade",
+    "downgraded",
+    "negative outlook",
+    "default",
+    "fraud",
+    "penalty",
+    "fine imposed",
+    "sebi order",
+    "show cause",
+    "suspension",
+    "disposal",
+    "sale of shares",
+    "sold shares",
+    "pledge creation",
+    "creation of pledge",
+    "invocation of pledge",
+    "asm",
+    "gsm",
+    "additional surveillance",
+    "graded surveillance",
+    "strike",
+    "shutdown",
+    "termination of contract",
+    "cancellation of order",
+  ];
+
+  const goodSignals = [
+    "profit",
+    "net profit",
+    "upgrade",
+    "upgraded",
+    "positive outlook",
+    "dividend",
+    "devident",
+    "bonus",
+    "split",
+    "sub-division",
+    "buyback",
+    "order",
+    "contract",
+    "award",
+    "letter of award",
+    "loa",
+    "capex",
+    "capacity",
+    "commissioning",
+    "commercial production",
+    "usfda",
+    "approval",
+    "launch",
+    "release of pledge",
+    "purchase",
+    "acquisition of shares",
+  ];
+
+  const isBad = badSignals.some((sig) => text.includes(sig));
+  const isGood = goodSignals.some((sig) => text.includes(sig));
+
+  let sentimentPrefix = "🟡 CATALYST NEWS";
+  if (isBad && !isGood) {
+    sentimentPrefix = "🔴 BAD NEWS";
+  } else if (isGood && !isBad) {
+    sentimentPrefix = "🟢 GOOD NEWS";
+  } else if (isBad && isGood) {
+    sentimentPrefix = "🔴 BAD NEWS";
   }
 
-  return { allowed: true, badge, matchedKeywords };
+  // Categorize specific news type
+  let categoryLabel = "CORPORATE EVENT";
+  if (text.includes("7(2)") || text.includes("29(2)") || text.includes("insider") || text.includes("promoter") || text.includes("pit regulation")) {
+    if (text.includes("disposal") || text.includes("sale") || text.includes("sold") || text.includes("pledge creation")) {
+      sentimentPrefix = "🔴 BAD NEWS";
+      categoryLabel = "INSIDER / PROMOTER SELLING";
+    } else if (text.includes("release of pledge") || text.includes("acquisition") || text.includes("purchase") || text.includes("bought")) {
+      sentimentPrefix = "🟢 GOOD NEWS";
+      categoryLabel = "PROMOTER / INSIDER BUYING";
+    } else {
+      categoryLabel = "PROMOTER / SHAREHOLDING DISCLOSURE";
+    }
+  } else if (text.includes("bulk deal") || text.includes("block deal")) {
+    categoryLabel = "BULK / BLOCK DEAL";
+  } else if (text.includes("surveillance") || text.includes("circuit") || text.includes("asm") || text.includes("gsm")) {
+    sentimentPrefix = "🔴 BAD NEWS";
+    categoryLabel = "EXCHANGE SURVEILLANCE / CIRCUIT";
+  } else if (text.includes("rating") || text.includes("credit rating")) {
+    categoryLabel = "CREDIT RATING UPDATE";
+  } else if (text.includes("result") || text.includes("financial") || text.includes("revenue") || text.includes("profit") || text.includes("loss")) {
+    categoryLabel = "FINANCIAL RESULTS";
+  } else if (text.includes("dividend") || text.includes("devident")) {
+    sentimentPrefix = "🟢 GOOD NEWS";
+    categoryLabel = "DIVIDEND UPDATE";
+  } else if (text.includes("bonus") || text.includes("split") || text.includes("sub-division")) {
+    sentimentPrefix = "🟢 GOOD NEWS";
+    categoryLabel = "BONUS / STOCK SPLIT";
+  } else if (text.includes("buyback")) {
+    sentimentPrefix = "🟢 GOOD NEWS";
+    categoryLabel = "SHARE BUYBACK";
+  } else if (text.includes("order") || text.includes("contract") || text.includes("award") || text.includes("letter of award") || text.includes("loa")) {
+    sentimentPrefix = "🟢 GOOD NEWS";
+    categoryLabel = "ORDER / CONTRACT WIN";
+  } else if (text.includes("capex") || text.includes("capacity") || text.includes("commissioning") || text.includes("commercial production") || text.includes("usfda") || text.includes("approval") || text.includes("launch")) {
+    sentimentPrefix = "🟢 GOOD NEWS";
+    categoryLabel = "EXPANSION / REGULATORY APPROVAL";
+  }
+
+  const badge = `${sentimentPrefix} | ${categoryLabel}`;
+  return { allowed: true, sentiment: sentimentPrefix, badge, matchedKeywords };
 }
 
 async function fetchXmlFeed(url, sourceLabel, referer) {
@@ -397,10 +502,11 @@ async function fetchAllFeeds() {
   };
 }
 
-async function sendTelegramToAll(targets, text) {
+async function sendTelegramAlert(token, chatIds, text) {
   let sentCount = 0;
-  for (const { token, chatId } of targets) {
-    const tgUrl = new URL(`/bot${token}/sendMessage`, "https://api.telegram.org").href;
+  const tgUrl = new URL(`/bot${token}/sendMessage`, "https://api.telegram.org").href;
+
+  for (const chatId of chatIds) {
     const resp = await fetch(tgUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -425,17 +531,18 @@ async function processAnnouncements(env, { seedOnly = false, bypassTimeGuard = f
     return { skipped: true, reason: "Outside 08:00 AM - 09:00 PM IST window" };
   }
 
-  const targets = getTelegramTargets(env);
-  if (targets.length === 0 && !seedOnly) {
+  const { token, chatIds } = getTelegramConfig(env);
+  if ((!token || chatIds.length === 0) && !seedOnly) {
     return {
       skipped: true,
-      reason: "No Telegram targets configured",
-      hasToken: Boolean(env.TELEGRAM_BOT_TOKEN),
-      hasChatId: Boolean(env.TELEGRAM_CHAT_ID),
+      reason: "Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID",
+      hasToken: Boolean(token),
+      chatIdsCount: chatIds.length,
     };
   }
 
   const todayStr = istNow.toISOString().slice(0, 10).replace(/-/g, "");
+  const timeStrIST = istNow.toISOString().slice(11, 19);
   const kvKey = `seen_sent_${todayStr}`;
 
   const [savedRaw, eqMaster, feed] = await Promise.all([
@@ -444,13 +551,18 @@ async function processAnnouncements(env, { seedOnly = false, bypassTimeGuard = f
     fetchAllFeeds(),
   ]);
 
-  const seenSentIds = new Set(savedRaw ? JSON.parse(savedRaw) : []);
+  const savedEntries = savedRaw ? JSON.parse(savedRaw) : [];
+  const seenSentIds = new Set(
+    savedEntries.map((entry) => (typeof entry === "string" ? entry : entry.id))
+  );
+
   let needsKvWrite = false;
   let alertsSent = 0;
   let filteredOut = 0;
 
-  const maxAlertsPerRun = Math.max(1, Math.floor(40 / Math.max(1, targets.length)));
+  const maxAlertsPerRun = Math.max(1, Math.floor(40 / Math.max(1, chatIds.length)));
 
+  // Process BSE + NSE Corporate Filings across all active categories (prefixed with 🟢 GOOD NEWS / 🔴 BAD NEWS / 🟡 CATALYST NEWS)
   for (const item of feed.items.reverse()) {
     if (!item.guid || seenSentIds.has(item.guid)) continue;
 
@@ -462,6 +574,14 @@ async function processAnnouncements(env, { seedOnly = false, bypassTimeGuard = f
 
     if (seedOnly) {
       seenSentIds.add(item.guid);
+      savedEntries.push({
+        id: item.guid,
+        source: item.source,
+        badge: "SEEDED",
+        title: item.title,
+        link: item.link,
+        timeIST: timeStrIST,
+      });
       needsKvWrite = true;
       continue;
     }
@@ -475,16 +595,24 @@ async function processAnnouncements(env, { seedOnly = false, bypassTimeGuard = f
       (item.description ? `📝 ${item.description.slice(0, 500)}\n\n` : "") +
       (item.link ? `📄 <a href="${item.link}">Open Official ${item.source} Filing</a>` : "");
 
-    const delivered = await sendTelegramToAll(targets, msg);
+    const delivered = await sendTelegramAlert(token, chatIds, msg);
     if (delivered > 0) {
       seenSentIds.add(item.guid);
+      savedEntries.push({
+        id: item.guid,
+        source: item.source,
+        badge: check.badge,
+        title: item.title,
+        link: item.link,
+        timeIST: timeStrIST,
+      });
       alertsSent++;
       needsKvWrite = true;
     }
   }
 
   if (needsKvWrite) {
-    await env.NEWS_KV.put(kvKey, JSON.stringify([...seenSentIds]), {
+    await env.NEWS_KV.put(kvKey, JSON.stringify(savedEntries), {
       expirationTtl: 172800,
     });
   }
@@ -495,14 +623,14 @@ async function processAnnouncements(env, { seedOnly = false, bypassTimeGuard = f
     eqMasterLoaded: eqMaster.loaded,
     activeEqStocksCount: eqMaster.eqCount,
     dateIST: todayStr,
-    timeIST: istNow.toISOString().slice(11, 19),
-    telegramDestinations: targets.length,
+    timeIST: timeStrIST,
+    telegramChatIdsCount: chatIds.length,
     seededSilently: seedOnly,
     fetchedTotal: feed.items.length,
     filteredOutNoise: filteredOut,
     newAlertsSent: alertsSent,
     kvWritePerformed: needsKvWrite,
-    totalSentTrackedToday: seenSentIds.size,
+    totalSentTrackedToday: savedEntries.length,
   };
 }
 
@@ -513,16 +641,27 @@ export default {
 
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
-    const targets = getTelegramTargets(env);
+    const { token, chatIds } = getTelegramConfig(env);
     const istNow = getIstDate();
     const todayStr = istNow.toISOString().slice(0, 10).replace(/-/g, "");
+
+    if (url.pathname === "/history") {
+      const savedRaw = await env.NEWS_KV.get(`seen_sent_${todayStr}`);
+      const entries = savedRaw ? JSON.parse(savedRaw) : [];
+
+      return Response.json({
+        dateIST: todayStr,
+        totalSentToday: entries.length,
+        sentFilings: entries,
+      });
+    }
 
     if (url.pathname === "/debug") {
       const [eqMaster, feed] = await Promise.all([
         getActiveEqSeriesMap(env, todayStr),
         fetchAllFeeds(),
       ]);
-      const sampleClassified = feed.items.slice(0, 6).map((item) => ({
+      const sampleClassified = feed.items.slice(0, 8).map((item) => ({
         source: item.source,
         title: item.title,
         ...classifyFiling(item.title, item.description, item.source, eqMaster),
@@ -532,13 +671,11 @@ export default {
         itemsParsed: feed.items.length,
         eqMasterLoaded: eqMaster.loaded,
         activeEqStocksCount: eqMaster.eqCount,
-        blockedNonEqStocksCount: eqMaster.nonEqCount,
         bseDebug: feed.bseDebug,
         nseDebug: feed.nseDebug,
         sampleClassified,
-        hasToken: Boolean(env.TELEGRAM_BOT_TOKEN),
-        hasChatId: Boolean(env.TELEGRAM_CHAT_ID),
-        telegramDestinationsConfigured: targets.length,
+        hasToken: Boolean(token),
+        chatIdsConfigured: chatIds.length,
       });
     }
 
@@ -550,12 +687,11 @@ export default {
         status: "ok",
         windowIST: "08:00 AM - 09:00 PM IST (Every day)",
         currentIST: istNow.toISOString().replace("T", " ").slice(0, 19),
+        allowedKeywordsCount: ALLOWED_KEYWORDS.length,
         allowedKeywords: ALLOWED_KEYWORDS,
         blockedScrips: BLOCKED_SCRIPS,
-        blockedSeriesPattern: BLOCKED_SERIES_REGEX.toString(),
-        hasToken: Boolean(env.TELEGRAM_BOT_TOKEN),
-        hasChatId: Boolean(env.TELEGRAM_CHAT_ID),
-        telegramDestinationsConfigured: targets.length,
+        hasToken: Boolean(token),
+        chatIdsConfigured: chatIds.length,
         totalSentTrackedToday: seenCount,
       });
     }
@@ -571,7 +707,7 @@ export default {
     }
 
     return new Response(
-      `BSE/NSE Filtered News Telegram Worker is active.\nAllowed: ${ALLOWED_KEYWORDS.join(", ")}\nSeries Filter: Active NSE EQ Series Only (Blocks ETFs, Mutual Funds, -SM, -BE, -BZ, -ST, -Z & Suspended)\nEndpoints: /status | /seed | /run | /debug`,
+      `BSE/NSE Corporate News Telegram Worker is active.\nPrefixes: 🟢 GOOD NEWS | 🔴 BAD NEWS | 🟡 CATALYST NEWS\nCategories: Results, Credit Ratings, Dividends, Bonus/Split, Buybacks, Orders, Capex/USFDA, Promoter/Insider 7(2)/29(2), Bulk/Block Deals, Surveillance\nEndpoints: /status | /history | /seed | /run | /debug`,
       { status: 200, headers: { "Content-Type": "text/plain" } }
     );
   },
