@@ -6,8 +6,9 @@ const NSE_GNEWS_RSS_URL = new URL(
   "https://news.google.com"
 ).href;
 
-// Drawdown scanner configuration (-90% or lower from All-Time High)
+// Drawdown scanner configuration (-90% or lower from All-Time High, CMP > ₹50)
 const MIN_DRAWDOWN_PCT = -90.0;
+const MIN_CURRENT_PRICE = 50.0;
 const BATCH_SIZE = 20;
 const MAX_MATCHES_PER_RUN = 6;
 
@@ -708,7 +709,7 @@ async function sendTelegramAlert(token, chatIds, text) {
   return sentCount;
 }
 
-// 1. Sequential NSE -90% Drawdown Scanner (runs 24/7 across all ~2,473 EQ stocks)
+// 1. Sequential NSE -90% Drawdown Scanner (CMP > ₹50, runs 24/7 across all ~2,473 EQ stocks)
 async function processDrawdown90Scan(env, kv, eqMaster, exchangeItems, todayStr, timeStrIST, customBatchSize = null) {
   const { token, chatIds } = getTelegramConfig(env);
   if (!eqMaster.loaded || eqMaster.eqStocks.length === 0) {
@@ -741,7 +742,7 @@ async function processDrawdown90Scan(env, kv, eqMaster, exchangeItems, todayStr,
   const batchMatches = [];
   for (let i = 0; i < batch.length; i++) {
     const q = quotes[i];
-    if (q && q.drawdownPct <= MIN_DRAWDOWN_PCT) {
+    if (q && q.drawdownPct <= MIN_DRAWDOWN_PCT && q.currentPrice > MIN_CURRENT_PRICE) {
       batchMatches.push({ stock: batch[i], quote: q });
     }
   }
@@ -777,7 +778,7 @@ async function processDrawdown90Scan(env, kv, eqMaster, exchangeItems, todayStr,
     const msg =
       `📉 <b>NSE -90%+ DRAWDOWN ALERT (${match.quote.drawdownPct}%)</b>\n` +
       `🏢 <b>${escapeHtml(match.stock.name)}</b> (<code>${match.stock.symbol}</code>)\n` +
-      `💰 <b>CMP:</b> ₹${match.quote.currentPrice} | <b>ATH:</b> ₹${match.quote.allTimeHigh}\n` +
+      `💰 <b>CMP:</b> ₹${match.quote.currentPrice} (&gt; ₹${MIN_CURRENT_PRICE}) | <b>ATH:</b> ₹${match.quote.allTimeHigh}\n` +
       `🕒 ${timeStrIST} IST\n\n` +
       newsSection;
 
@@ -974,6 +975,7 @@ export default {
       return Response.json({
         dateIST: todayStr,
         minDrawdownThreshold: `${MIN_DRAWDOWN_PCT}%`,
+        minCurrentPrice: MIN_CURRENT_PRICE,
         currentCursorIndex: cursor,
         totalDrawdownHitsToday: hits.length,
         hits,
@@ -983,7 +985,7 @@ export default {
     if (url.pathname === "/check") {
       const symbol = (url.searchParams.get("symbol") || "").trim().toUpperCase();
       if (!symbol) {
-        return Response.json({ error: "Provide ?symbol=GTLINFRA" }, { status: 400 });
+        return Response.json({ error: "Provide ?symbol=HUBTOWN" }, { status: 400 });
       }
       const [eqMaster, feed, quote] = await Promise.all([
         getActiveEqMasterList(kv, todayStr),
@@ -1001,7 +1003,7 @@ export default {
         symbol,
         name: found.name,
         quote,
-        meetsMinus90Criteria: quote ? quote.drawdownPct <= MIN_DRAWDOWN_PCT : false,
+        meetsCriteria: quote ? (quote.drawdownPct <= MIN_DRAWDOWN_PCT && quote.currentPrice > MIN_CURRENT_PRICE) : false,
         newsStatus: news.overallStatus,
         news,
       });
@@ -1035,6 +1037,7 @@ export default {
         status: "ok",
         currentIST: istNow.toISOString().replace("T", " ").slice(0, 19),
         minDrawdownThreshold: `${MIN_DRAWDOWN_PCT}%`,
+        minCurrentPrice: MIN_CURRENT_PRICE,
         drawdownCursorIndex: Number(cursorRaw) || 0,
         totalDrawdownHitsToday: hitsCount,
         totalCorporateNewsSentToday: seenCount,
@@ -1061,9 +1064,9 @@ export default {
     }
 
     return new Response(
-      `Combined NSE -90%+ Drawdown & BSE/NSE Corporate News Telegram Worker is active.\n` +
-        `Drawdown Filter: <= ${MIN_DRAWDOWN_PCT}% from ATH (Reports 🟢 GOOD NEWS, 🔴 BAD NEWS, 🟡 MARKET NEWS, or ⚪ NO NEWS)\n` +
-        `Endpoints: /run | /hits | /check?symbol=GTLINFRA | /reset | /history | /status | /seed`,
+      `Combined NSE -90%+ Drawdown (CMP > ₹${MIN_CURRENT_PRICE}) & BSE/NSE Corporate News Telegram Worker is active.\n` +
+        `Drawdown Filter: <= ${MIN_DRAWDOWN_PCT}% from ATH & CMP > ₹${MIN_CURRENT_PRICE} (Reports 🟢 GOOD NEWS, 🔴 BAD NEWS, 🟡 MARKET NEWS, or ⚪ NO NEWS)\n` +
+        `Endpoints: /run | /hits | /check?symbol=HUBTOWN | /reset | /history | /status | /seed`,
       { status: 200, headers: { "Content-Type": "text/plain" } }
     );
   },
