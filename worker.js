@@ -11,6 +11,9 @@ const MIN_MARKET_CAP_CR = 1000.0; // Gate 3: Approx Market Cap must be at least 
 const BATCH_SIZE = 38;
 const MAX_MATCHES_PER_RUN = 1;
 
+// In-isolate memory fallback (persists across warm requests on the same Cloudflare worker isolate even if KV write quota is full)
+const MEM_STORE = new Map();
+
 function getIstDate() {
   return new Date(Date.now() + 5.5 * 60 * 60 * 1000);
 }
@@ -19,15 +22,14 @@ function getKv(env) {
   return env?.MARKET_KV || env?.NEWS_KV || null;
 }
 
-// Global KV first + Edge-local Cache API fallback
+// Multi-tier state reader: In-memory isolate -> Cache API -> KV
 async function getStateValue(key, kv = null, baseOrigin = "https://bse-live-news-bot.karuppasamyvadivelsvbt1234.workers.dev") {
-  if (kv) {
-    try {
-      const kvVal = await kv.get(key);
-      if (kvVal !== null && kvVal !== undefined) {
-        return kvVal;
-      }
-    } catch (e) {}
+  if (MEM_STORE.has(key)) {
+    const entry = MEM_STORE.get(key);
+    if (entry.expiresAt > Date.now()) {
+      return entry.value;
+    }
+    MEM_STORE.delete(key);
   }
 
   try {
@@ -35,15 +37,29 @@ async function getStateValue(key, kv = null, baseOrigin = "https://bse-live-news
     const cacheUrl = new URL(`/__state/${encodeURIComponent(key)}`, baseOrigin).href;
     const cached = await cache.match(cacheUrl);
     if (cached) {
-      return await cached.text();
+      const txt = await cached.text();
+      MEM_STORE.set(key, { value: txt, expiresAt: Date.now() + 3600 * 1000 });
+      return txt;
     }
   } catch (e) {}
+
+  if (kv) {
+    try {
+      const kvVal = await kv.get(key);
+      if (kvVal !== null && kvVal !== undefined) {
+        MEM_STORE.set(key, { value: kvVal, expiresAt: Date.now() + 3600 * 1000 });
+        return kvVal;
+      }
+    } catch (e) {}
+  }
 
   return null;
 }
 
 async function setStateValue(key, value, ttlSeconds = 172800, kv = null, baseOrigin = "https://bse-live-news-bot.karuppasamyvadivelsvbt1234.workers.dev", writeToKv = true) {
   const strVal = String(value);
+  MEM_STORE.set(key, { value: strVal, expiresAt: Date.now() + ttlSeconds * 1000 });
+
   try {
     const cache = caches.default;
     const cacheUrl = new URL(`/__state/${encodeURIComponent(key)}`, baseOrigin).href;
@@ -62,7 +78,7 @@ async function setStateValue(key, value, ttlSeconds = 172800, kv = null, baseOri
     try {
       await kv.put(key, strVal, { expirationTtl: ttlSeconds });
     } catch (e) {
-      // Ignore if daily 1,000 KV write quota is full
+      // Daily 1,000 KV write quota reached; MEM_STORE & Cache API still advance the cursor cleanly
     }
   }
 }
@@ -189,7 +205,6 @@ async function getNseEqMasterList(kv, todayStr, baseOrigin) {
   throw new Error("Failed to load NSE EQUITY_L.csv and no fallback cache available");
 }
 
-// Fetch live price & All-Time High from Yahoo Finance (.NS)
 async function fetchStockDrawdown(symbol, hostIdx = 0) {
   const host = hostIdx % 2 === 0 ? "query1.finance.yahoo.com" : "query2.finance.yahoo.com";
   const url = `https://${host}/v8/finance/chart/${encodeURIComponent(symbol)}.NS?range=max&interval=1mo`;
@@ -235,9 +250,7 @@ async function fetchStockDrawdown(symbol, hostIdx = 0) {
   }
 }
 
-// Gate 3 Helper: Fetch Approx Market Cap in INR Crores (NSE Quote API primary + Yahoo quoteSummary fallback)
 async function fetchMarketCapCrores(symbol, currentPrice) {
-  // 1. Primary: Official NSE Quote Equity API (issuedSize * lastPrice)
   try {
     const nseUrl = `https://www.nseindia.com/api/quote-equity?symbol=${encodeURIComponent(symbol)}`;
     const resp = await fetch(nseUrl, {
@@ -259,7 +272,6 @@ async function fetchMarketCapCrores(symbol, currentPrice) {
     }
   } catch (e) {}
 
-  // 2. Fallback: Yahoo Finance quoteSummary price module
   try {
     const yhUrl = `https://query1.finance.yahoo.com/v10/finance/quoteSummary/${encodeURIComponent(symbol)}.NS?modules=price`;
     const resp = await fetch(yhUrl, {
@@ -361,7 +373,6 @@ async function fetchExchangeFeeds() {
   return [...bseItems, ...nseItems];
 }
 
-// Gate 4: Check today & past 2 days exchange & market news (explicitly reports NO NEWS if empty)
 async function checkStockMarketNews(stock, exchangeItems) {
   const matchedNews = [];
   const symRegex = new RegExp(`\\b${stock.symbol}\\b`, "i");
@@ -443,8 +454,7 @@ async function sendTelegramAlert(token, chatIds, text) {
   return sent;
 }
 
-// Strict 4-Gate Sequential Scanner:
-// Gate 1: Drawdown <= -90% -> Gate 2: CMP > ₹20 -> Gate 3: Approx Market Cap >= ₹1,000 Cr -> Gate 4: 48h News + Telegram
+// Strict 4-Gate Sequential Scanner with immediate cursor persistence (MEM_STORE + Cache API + KV)
 async function runStrictFourGateScan(env, customBatchSize = null, baseOrigin = "https://bse-live-news-bot.karuppasamyvadivelsvbt1234.workers.dev") {
   const kv = getKv(env);
   const istNow = getIstDate();
@@ -454,8 +464,8 @@ async function runStrictFourGateScan(env, customBatchSize = null, baseOrigin = "
   const stocks = await getNseEqMasterList(kv, todayStr, baseOrigin);
   const totalStocks = stocks.length;
 
-  const cursorKey = "strict4gate_v3_cursor_idx";
-  const hitsKey = `strict4gate_v3_hits_${todayStr}`;
+  const cursorKey = "strict4gate_v4_cursor_idx";
+  const hitsKey = `strict4gate_v4_hits_${todayStr}`;
 
   const [cursorRaw, hitsRaw] = await Promise.all([
     getStateValue(cursorKey, kv, baseOrigin),
@@ -470,7 +480,6 @@ async function runStrictFourGateScan(env, customBatchSize = null, baseOrigin = "
   const batch = stocks.slice(startIdx, endIdx);
   const nextCursor = endIdx >= totalStocks ? 0 : endIdx;
 
-  // Fetch 38 quotes in parallel
   const quotes = await Promise.all(
     batch.map((stock, i) => fetchStockDrawdown(stock.symbol, startIdx + i))
   );
@@ -484,13 +493,11 @@ async function runStrictFourGateScan(env, customBatchSize = null, baseOrigin = "
     const q = quotes[i];
     if (!q) continue;
 
-    // GATE 1: Drawdown <= -90.0%
     if (q.drawdownPct > MIN_DRAWDOWN_PCT) {
       gate1Failed++;
       continue;
     }
 
-    // GATE 2: CMP > ₹20.0
     if (q.currentPrice <= MIN_CURRENT_PRICE) {
       gate2Failed++;
       continue;
@@ -519,7 +526,6 @@ async function runStrictFourGateScan(env, customBatchSize = null, baseOrigin = "
       const { stock, quote } = candidates[i];
       const mcapCr = await fetchMarketCapCrores(stock.symbol, quote.currentPrice);
 
-      // GATE 3: Approx Market Cap must be >= ₹1,000 Crore
       if (mcapCr === null || mcapCr < MIN_MARKET_CAP_CR) {
         gate3FailedMcap++;
         continue;
@@ -539,7 +545,7 @@ async function runStrictFourGateScan(env, customBatchSize = null, baseOrigin = "
       for (const match of passedAllThree.slice(0, MAX_MATCHES_PER_RUN)) {
         const { stock, quote, marketCapCr } = match;
 
-        const symbolLockKey = `strict4gate_v3_sent_${todayStr}_${stock.symbol}`;
+        const symbolLockKey = `strict4gate_v4_sent_${todayStr}_${stock.symbol}`;
         const alreadySentGlobal = await getStateValue(symbolLockKey, kv, baseOrigin);
         if (alreadySentGlobal) {
           alertedSymbols.add(stock.symbol);
@@ -548,7 +554,6 @@ async function runStrictFourGateScan(env, customBatchSize = null, baseOrigin = "
 
         await setStateValue(symbolLockKey, timeStrIST, 172800, kv, baseOrigin, true);
 
-        // GATE 4: 48h Unblocked News Check
         const newsReport = await checkStockMarketNews(stock, exchangeItems);
 
         const hitRecord = {
@@ -600,8 +605,8 @@ async function runStrictFourGateScan(env, customBatchSize = null, baseOrigin = "
   }
 
   const finalCursor = deferredMoreMatches ? startIdx : nextCursor;
-  const shouldWriteCursorToKv = hitsUpdated || finalCursor === 0 || Math.floor(startIdx / batchSize) % 2 === 0;
-  await setStateValue(cursorKey, String(finalCursor), 172800, kv, baseOrigin, shouldWriteCursorToKv);
+  // Always persist cursor on every single run across MEM_STORE + Cache API + KV
+  await setStateValue(cursorKey, String(finalCursor), 172800, kv, baseOrigin, true);
 
   if (hitsUpdated) {
     await setStateValue(hitsKey, JSON.stringify(existingHits), 172800, kv, baseOrigin, true);
@@ -609,7 +614,7 @@ async function runStrictFourGateScan(env, customBatchSize = null, baseOrigin = "
 
   return {
     status: "executed",
-    mode: "STRICT_4_GATE_MCAP1000CR_CMP20_V3",
+    mode: "STRICT_4_GATE_MCAP1000CR_CMP20_V4",
     dateIST: todayStr,
     timeIST: timeStrIST,
     activeEqStocksCount: totalStocks,
@@ -651,7 +656,7 @@ export default {
       }
 
       if (url.pathname === "/hits") {
-        const hitsRaw = await getStateValue(`strict4gate_v3_hits_${todayStr}`, kv, baseOrigin);
+        const hitsRaw = await getStateValue(`strict4gate_v4_hits_${todayStr}`, kv, baseOrigin);
         const hits = hitsRaw ? JSON.parse(hitsRaw) : [];
         return Response.json({
           dateIST: todayStr,
@@ -699,17 +704,17 @@ export default {
       }
 
       if (url.pathname === "/reset") {
-        await setStateValue("strict4gate_v3_cursor_idx", "0", 172800, kv, baseOrigin, true);
+        await setStateValue("strict4gate_v4_cursor_idx", "0", 172800, kv, baseOrigin, true);
         return Response.json({ status: "cursor_reset_to_0" });
       }
 
       if (url.pathname === "/status") {
-        const cursor = (await getStateValue("strict4gate_v3_cursor_idx", kv, baseOrigin)) || "0";
-        const hitsRaw = await getStateValue(`strict4gate_v3_hits_${todayStr}`, kv, baseOrigin);
+        const cursor = (await getStateValue("strict4gate_v4_cursor_idx", kv, baseOrigin)) || "0";
+        const hitsRaw = await getStateValue(`strict4gate_v4_hits_${todayStr}`, kv, baseOrigin);
         const hitsCount = hitsRaw ? JSON.parse(hitsRaw).length : 0;
         return Response.json({
           status: "ok",
-          mode: "STRICT_4_GATE_MCAP1000CR_CMP20_V3",
+          mode: "STRICT_4_GATE_MCAP1000CR_CMP20_V4",
           currentIST: istNow.toISOString().replace("T", " ").slice(0, 19),
           batchSizePerMinute: BATCH_SIZE,
           gate1Rule: `Drawdown <= ${MIN_DRAWDOWN_PCT}%`,
