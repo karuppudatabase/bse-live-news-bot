@@ -30,20 +30,31 @@ const ALLOWED_KEYWORDS = [
   "security",
 ];
 
-// Specific suspended or SME scrips/symbols to always ignore
+// Specific suspended, SME, or ETF scrips/symbols to always ignore
 const BLOCKED_SCRIPS = [
   "533400",
   "FCONSUMER",
   "FUTURE CONSUMER",
   "DYNAMIC",
   "DYNAMIC SERVICES",
+  "544846",
 ];
 
 // Restricted / Surveillance / SME / Z-group suffixes to block if present in text
 const BLOCKED_SERIES_REGEX = /-(BE|BZ|BL|BT|SM|ST|SZ|IT|Z)\b/i;
 
-// Noise & insolvency phrases blocked even if they contain an allowed word
+// ETF / Mutual Fund / Index Fund / REIT / InvIT / Gold / Silver fund patterns to block
+const BLOCKED_INSTRUMENT_REGEX = /\b(ETF|ETFS|MUTUAL FUND|INDEX FUND|FOF|FUND OF FUNDS|LIQUIDBEES|GOLD BEES|SILVER BEES|NIFTY BEES|BANK BEES|REIT|INVIT|AMC)\b/i;
+
+// Noise, ETF NAV, & insolvency phrases blocked even if they contain an allowed word
 const BLOCKED_PHRASES = [
+  "nav as on",
+  "daily nav",
+  "net asset value",
+  "scheme information document",
+  "statement of additional information",
+  "key information memorandum",
+  "idcw",
   "closure of trading window",
   "trading window",
   "newspaper publication",
@@ -231,6 +242,11 @@ function isTradableEquity(title, description, source, eqMaster) {
 
   if (BLOCKED_SCRIPS.some((s) => upperTitle.includes(s))) {
     return { valid: false, reason: "blocked_scrip" };
+  }
+
+  // Block ETFs, Mutual Funds, Index Funds, REITs, InvITs
+  if (BLOCKED_INSTRUMENT_REGEX.test(upperCombined)) {
+    return { valid: false, reason: "blocked_etf_or_fund" };
   }
 
   if (BLOCKED_SERIES_REGEX.test(upperCombined)) {
@@ -422,7 +438,6 @@ async function processAnnouncements(env, { seedOnly = false, bypassTimeGuard = f
     fetchAllFeeds(),
   ]);
 
-  // Only stores IDs of VALID alerts (or seeded IDs), cutting KV writes by ~90%
   const seenSentIds = new Set(savedRaw ? JSON.parse(savedRaw) : []);
   let needsKvWrite = false;
   let alertsSent = 0;
@@ -436,7 +451,7 @@ async function processAnnouncements(env, { seedOnly = false, bypassTimeGuard = f
     const check = classifyFiling(item.title, item.description, item.source, eqMaster);
     if (!check.allowed) {
       filteredOut++;
-      continue; // Skip KV write for ignored noise!
+      continue;
     }
 
     if (seedOnly) {
@@ -550,7 +565,7 @@ export default {
     }
 
     return new Response(
-      `BSE/NSE Filtered News Telegram Worker is active.\nAllowed: ${ALLOWED_KEYWORDS.join(", ")}\nSeries Filter: Active NSE EQ Series Only (Blocks -SM, -BE, -BZ, -ST, -Z & Suspended)\nEndpoints: /status | /seed | /run | /debug`,
+      `BSE/NSE Filtered News Telegram Worker is active.\nAllowed: ${ALLOWED_KEYWORDS.join(", ")}\nSeries Filter: Active NSE EQ Series Only (Blocks ETFs, Mutual Funds, -SM, -BE, -BZ, -ST, -Z & Suspended)\nEndpoints: /status | /seed | /run | /debug`,
       { status: 200, headers: { "Content-Type": "text/plain" } }
     );
   },
