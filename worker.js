@@ -8,15 +8,26 @@ const NSE_GNEWS_RSS_URL = new URL(
 
 // Strict whitelist: ALL selected corporate catalyst keywords
 const ALLOWED_KEYWORDS = [
-  "result","results",
+  "result",
+  "results",
   "financial",
   "dividend",
   "devident",
   "bonus",
-  "event","events",
+  "event",
+  "events",
   "split",
-  "announcement","report","revenue","profit",
-
+  "announcement",
+  "report",
+  "revenue",
+  "profit",
+  "order",
+  "contract",
+  "award",
+  "buyback",
+  "acquisition",
+  "merger",
+  "security",
 ];
 
 // Specific suspended or SME scrips/symbols to always ignore
@@ -55,7 +66,8 @@ const BLOCKED_PHRASES = [
   "insolvency and bankruptcy",
   "ibbi",
   "liquidation",
-  "debt","price"
+  "debt",
+  "price",
 ];
 
 function getIstDate() {
@@ -113,7 +125,7 @@ function parseCsvLine(line) {
   return cols;
 }
 
-// Fetch & cache NSE EQUITY_L.csv once per day so ONLY active SERIES === "EQ" mainboard stocks pass
+// Fetch & cache NSE EQUITY_L.csv once per day (only 1 KV write/day)
 async function getActiveEqSeriesMap(env, todayStr) {
   const kvKey = `nse_eq_master_${todayStr}`;
   const cachedRaw = await env.NEWS_KV.get(kvKey);
@@ -170,7 +182,6 @@ async function getActiveEqSeriesMap(env, todayStr) {
       }
     }
 
-    // Store once per day (1 KV write/day)
     await env.NEWS_KV.put(kvKey, JSON.stringify({ eq: eqList, nonEq: nonEqList }), {
       expirationTtl: 172800,
     });
@@ -218,34 +229,28 @@ function isTradableEquity(title, description, source, eqMaster) {
   const upperTitle = title.toUpperCase();
   const upperCombined = `${title} ${description}`.toUpperCase();
 
-  // 1. Block explicitly blacklisted/suspended/SME scrips
   if (BLOCKED_SCRIPS.some((s) => upperTitle.includes(s))) {
     return { valid: false, reason: "blocked_scrip" };
   }
 
-  // 2. Block explicit restricted/SME suffixes (-BE, -BZ, -SM, -ST, -Z, etc.)
   if (BLOCKED_SERIES_REGEX.test(upperCombined)) {
     return { valid: false, reason: "blocked_series_suffix" };
   }
 
-  // 3. Block BSE 6-digit debt/NCD scrip codes starting with 9 (e.g. (978258))
   const scripMatch = title.match(/\((\d{6})\)/);
   if (scripMatch && scripMatch[1].startsWith("9")) {
     return { valid: false, reason: "debt_scrip" };
   }
 
-  // 4. Verify against NSE EQUITY_L.csv master list (blocks -BE, -BZ, -SM, -ST, & suspended NSE stocks)
   if (eqMaster && eqMaster.loaded) {
     const cleanCompanyPart = title.split(" - ")[0].split(" | ")[0];
     const normCompany = normalizeCompanyName(cleanCompanyPart);
 
     if (normCompany) {
-      // Explicitly listed as BE/BZ/SM/ST in NSE master -> block immediately
       if (eqMaster.nonEqSet.has(normCompany) && !eqMaster.eqSet.has(normCompany)) {
         return { valid: false, reason: "nse_non_eq_series_BE_BZ_SM" };
       }
 
-      // For NSE filings, require the company to be in the active EQ series set (blocks suspended/SME-only NSE stocks)
       if ((source === "NSE" || source === "NSE-WEB") && !eqMaster.eqSet.has(normCompany)) {
         return { valid: false, reason: "not_active_nse_EQ_series" };
       }
@@ -273,7 +278,7 @@ function classifyFiling(title, description, source = "BSE", eqMaster = null) {
   }
 
   let badge = "📅 CORPORATE EVENT";
-  if (text.includes("result") || text.includes("financial")) {
+  if (text.includes("result") || text.includes("financial") || text.includes("revenue") || text.includes("profit")) {
     badge = "📊 FINANCIAL RESULTS";
   } else if (text.includes("dividend") || text.includes("devident")) {
     badge = "💰 DIVIDEND UPDATE";
@@ -409,7 +414,7 @@ async function processAnnouncements(env, { seedOnly = false, bypassTimeGuard = f
   }
 
   const todayStr = istNow.toISOString().slice(0, 10).replace(/-/g, "");
-  const kvKey = `seen_filings_${todayStr}`;
+  const kvKey = `seen_sent_${todayStr}`;
 
   const [savedRaw, eqMaster, feed] = await Promise.all([
     env.NEWS_KV.get(kvKey),
@@ -417,26 +422,30 @@ async function processAnnouncements(env, { seedOnly = false, bypassTimeGuard = f
     fetchAllFeeds(),
   ]);
 
-  const seenIds = new Set(savedRaw ? JSON.parse(savedRaw) : []);
-  let hasNewItems = false;
+  // Only stores IDs of VALID alerts (or seeded IDs), cutting KV writes by ~90%
+  const seenSentIds = new Set(savedRaw ? JSON.parse(savedRaw) : []);
+  let needsKvWrite = false;
   let alertsSent = 0;
   let filteredOut = 0;
 
   const maxAlertsPerRun = Math.max(1, Math.floor(40 / Math.max(1, targets.length)));
 
   for (const item of feed.items.reverse()) {
-    if (!item.guid || seenIds.has(item.guid)) continue;
-
-    seenIds.add(item.guid);
-    hasNewItems = true;
+    if (!item.guid || seenSentIds.has(item.guid)) continue;
 
     const check = classifyFiling(item.title, item.description, item.source, eqMaster);
     if (!check.allowed) {
       filteredOut++;
+      continue; // Skip KV write for ignored noise!
+    }
+
+    if (seedOnly) {
+      seenSentIds.add(item.guid);
+      needsKvWrite = true;
       continue;
     }
 
-    if (seedOnly || alertsSent >= maxAlertsPerRun) continue;
+    if (alertsSent >= maxAlertsPerRun) continue;
 
     const msg =
       `<b>${check.badge} (${item.source})</b>\n` +
@@ -446,11 +455,15 @@ async function processAnnouncements(env, { seedOnly = false, bypassTimeGuard = f
       (item.link ? `📄 <a href="${item.link}">Open Official ${item.source} Filing</a>` : "");
 
     const delivered = await sendTelegramToAll(targets, msg);
-    if (delivered > 0) alertsSent++;
+    if (delivered > 0) {
+      seenSentIds.add(item.guid);
+      alertsSent++;
+      needsKvWrite = true;
+    }
   }
 
-  if (hasNewItems) {
-    await env.NEWS_KV.put(kvKey, JSON.stringify([...seenIds]), {
+  if (needsKvWrite) {
+    await env.NEWS_KV.put(kvKey, JSON.stringify([...seenSentIds]), {
       expirationTtl: 172800,
     });
   }
@@ -467,7 +480,8 @@ async function processAnnouncements(env, { seedOnly = false, bypassTimeGuard = f
     fetchedTotal: feed.items.length,
     filteredOutNoise: filteredOut,
     newAlertsSent: alertsSent,
-    totalTrackedToday: seenIds.size,
+    kvWritePerformed: needsKvWrite,
+    totalSentTrackedToday: seenSentIds.size,
   };
 }
 
@@ -508,7 +522,7 @@ export default {
     }
 
     if (url.pathname === "/status") {
-      const savedRaw = await env.NEWS_KV.get(`seen_filings_${todayStr}`);
+      const savedRaw = await env.NEWS_KV.get(`seen_sent_${todayStr}`);
       const seenCount = savedRaw ? JSON.parse(savedRaw).length : 0;
 
       return Response.json({
@@ -521,7 +535,7 @@ export default {
         hasToken: Boolean(env.TELEGRAM_BOT_TOKEN),
         hasChatId: Boolean(env.TELEGRAM_CHAT_ID),
         telegramDestinationsConfigured: targets.length,
-        trackedCountToday: seenCount,
+        totalSentTrackedToday: seenCount,
       });
     }
 
