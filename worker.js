@@ -2,10 +2,9 @@ const NSE_EQUITY_CSV_URL = new URL("/content/equities/EQUITY_L.csv", "https://ns
 const BSE_XML_URL = new URL("/data/xml/announcements.xml", "https://www.bseindia.com").href;
 const NSE_RSS_URL = new URL("/content/RSS/Online_announcements.xml", "https://nsearchives.nseindia.com").href;
 
-// Strict 4-Gate Thresholds
-const MIN_DRAWDOWN_PCT = -90.0;   // Gate 1: Must be -90.0% or lower from ATH
-const MIN_CURRENT_PRICE = 20.0;   // Gate 2: Current price must be strictly above ₹20
-const MIN_MARKET_CAP_CR = 1000.0; // Gate 3: Approx Market Cap must be at least ₹1,000 Crore
+// Strict 3-Gate Thresholds (No ₹1,000 Cr Market Cap minimum block; displays Large / Mid / Small / Micro Cap label)
+const MIN_DRAWDOWN_PCT = -90.0; // Gate 1: Must be -90.0% or lower from ATH
+const MIN_CURRENT_PRICE = 20.0; // Gate 2: Current price must be strictly above ₹20
 
 // Safe batch size on Cloudflare Free Plan (38 Yahoo calls + up to 6 mcap/news/telegram calls < 50 subrequest cap)
 const BATCH_SIZE = 38;
@@ -250,7 +249,9 @@ async function fetchStockDrawdown(symbol, hostIdx = 0) {
   }
 }
 
+// Fetch Approx Market Cap in INR Crores (NSE Quote API primary + Yahoo quoteSummary fallback)
 async function fetchMarketCapCrores(symbol, currentPrice) {
+  // 1. Primary: Official NSE Quote Equity API (issuedSize * lastPrice)
   try {
     const nseUrl = `https://www.nseindia.com/api/quote-equity?symbol=${encodeURIComponent(symbol)}`;
     const resp = await fetch(nseUrl, {
@@ -272,6 +273,7 @@ async function fetchMarketCapCrores(symbol, currentPrice) {
     }
   } catch (e) {}
 
+  // 2. Fallback: Yahoo Finance quoteSummary price module
   try {
     const yhUrl = `https://query1.finance.yahoo.com/v10/finance/quoteSummary/${encodeURIComponent(symbol)}.NS?modules=price`;
     const resp = await fetch(yhUrl, {
@@ -294,9 +296,26 @@ async function fetchMarketCapCrores(symbol, currentPrice) {
   return null;
 }
 
-function formatMarketCap(mcapCr) {
-  if (mcapCr === null || mcapCr === undefined || isNaN(mcapCr)) return "N/A";
-  return `₹${mcapCr.toLocaleString("en-IN", { maximumFractionDigits: 0 })} Cr`;
+// Classify Market Cap into SEBI/AMFI Indian Equity Tiers (Large Cap / Mid Cap / Small Cap)
+function getMarketCapCategory(mcapCr) {
+  if (mcapCr === null || mcapCr === undefined || isNaN(mcapCr) || mcapCr <= 0) {
+    return "SMALL CAP (Unverified MCap)";
+  }
+  if (mcapCr >= 85000) {
+    return "LARGE CAP";
+  }
+  if (mcapCr >= 28000) {
+    return "MID CAP";
+  }
+  return "SMALL CAP";
+}
+
+function formatMarketCapWithTier(mcapCr) {
+  const tier = getMarketCapCategory(mcapCr);
+  if (mcapCr === null || mcapCr === undefined || isNaN(mcapCr) || mcapCr <= 0) {
+    return `${tier}`;
+  }
+  return `${tier} (₹${mcapCr.toLocaleString("en-IN", { maximumFractionDigits: 0 })} Cr)`;
 }
 
 function classifySentimentUnblocked(title, description = "") {
@@ -373,6 +392,7 @@ async function fetchExchangeFeeds() {
   return [...bseItems, ...nseItems];
 }
 
+// Gate 3: Check today & past 2 days exchange & market news (explicitly reports NO NEWS if empty)
 async function checkStockMarketNews(stock, exchangeItems) {
   const matchedNews = [];
   const symRegex = new RegExp(`\\b${stock.symbol}\\b`, "i");
@@ -454,8 +474,9 @@ async function sendTelegramAlert(token, chatIds, text) {
   return sent;
 }
 
-// Strict 4-Gate Sequential Scanner with immediate cursor persistence (MEM_STORE + Cache API + KV)
-async function runStrictFourGateScan(env, customBatchSize = null, baseOrigin = "https://bse-live-news-bot.karuppasamyvadivelsvbt1234.workers.dev") {
+// Strict 3-Gate Sequential Scanner:
+// Gate 1: Drawdown <= -90% -> Gate 2: CMP > ₹20 -> Gate 3: Market Cap Tier (Large/Mid/Small Cap) + 48h News + Telegram
+async function runStrictThreeGateScan(env, customBatchSize = null, baseOrigin = "https://bse-live-news-bot.karuppasamyvadivelsvbt1234.workers.dev") {
   const kv = getKv(env);
   const istNow = getIstDate();
   const todayStr = istNow.toISOString().slice(0, 10).replace(/-/g, "");
@@ -464,8 +485,8 @@ async function runStrictFourGateScan(env, customBatchSize = null, baseOrigin = "
   const stocks = await getNseEqMasterList(kv, todayStr, baseOrigin);
   const totalStocks = stocks.length;
 
-  const cursorKey = "strict4gate_v4_cursor_idx";
-  const hitsKey = `strict4gate_v4_hits_${todayStr}`;
+  const cursorKey = "strict3gate_captier_cursor_idx";
+  const hitsKey = `strict3gate_captier_hits_${todayStr}`;
 
   const [cursorRaw, hitsRaw] = await Promise.all([
     getStateValue(cursorKey, kv, baseOrigin),
@@ -486,18 +507,19 @@ async function runStrictFourGateScan(env, customBatchSize = null, baseOrigin = "
 
   let gate1Failed = 0;
   let gate2Failed = 0;
-  let gate3FailedMcap = 0;
   const passedGate1And2 = [];
 
   for (let i = 0; i < batch.length; i++) {
     const q = quotes[i];
     if (!q) continue;
 
+    // GATE 1: Drawdown <= -90.0%
     if (q.drawdownPct > MIN_DRAWDOWN_PCT) {
       gate1Failed++;
       continue;
     }
 
+    // GATE 2: CMP > ₹20.0
     if (q.currentPrice <= MIN_CURRENT_PRICE) {
       gate2Failed++;
       continue;
@@ -511,95 +533,78 @@ async function runStrictFourGateScan(env, customBatchSize = null, baseOrigin = "
   const newHits = [];
   let newAlertsSent = 0;
   let hitsUpdated = false;
-  let deferredMoreMatches = false;
 
-  const candidates = passedGate1And2.filter((m) => !alertedSymbols.has(m.stock.symbol));
+  const unalertedMatches = passedGate1And2.filter((m) => !alertedSymbols.has(m.stock.symbol));
+  const deferredMoreMatches = unalertedMatches.length > MAX_MATCHES_PER_RUN;
 
-  if (candidates.length > 0) {
-    const passedAllThree = [];
-    const maxMcapChecks = Math.min(candidates.length, 3);
-    if (candidates.length > maxMcapChecks) {
-      deferredMoreMatches = true;
-    }
+  if (unalertedMatches.length > 0) {
+    const exchangeItems = await fetchExchangeFeeds();
+    const { token, chatIds } = getTelegramConfig(env);
 
-    for (let i = 0; i < maxMcapChecks; i++) {
-      const { stock, quote } = candidates[i];
-      const mcapCr = await fetchMarketCapCrores(stock.symbol, quote.currentPrice);
+    for (const match of unalertedMatches.slice(0, MAX_MATCHES_PER_RUN)) {
+      const { stock, quote } = match;
 
-      if (mcapCr === null || mcapCr < MIN_MARKET_CAP_CR) {
-        gate3FailedMcap++;
+      const symbolLockKey = `strict3gate_captier_sent_${todayStr}_${stock.symbol}`;
+      const alreadySentGlobal = await getStateValue(symbolLockKey, kv, baseOrigin);
+      if (alreadySentGlobal) {
+        alertedSymbols.add(stock.symbol);
         continue;
       }
 
-      passedAllThree.push({ stock, quote, marketCapCr: mcapCr });
-    }
+      await setStateValue(symbolLockKey, timeStrIST, 172800, kv, baseOrigin, true);
 
-    if (passedAllThree.length > 0) {
-      if (passedAllThree.length > MAX_MATCHES_PER_RUN) {
-        deferredMoreMatches = true;
-      }
+      // Fetch Market Cap & classify into LARGE CAP / MID CAP / SMALL CAP (no ₹1,000 Cr filter!)
+      const mcapCr = await fetchMarketCapCrores(stock.symbol, quote.currentPrice);
+      const capCategory = getMarketCapCategory(mcapCr);
+      const capFormatted = formatMarketCapWithTier(mcapCr);
 
-      const exchangeItems = await fetchExchangeFeeds();
-      const { token, chatIds } = getTelegramConfig(env);
+      // GATE 3: 48h Unblocked News Check
+      const newsReport = await checkStockMarketNews(stock, exchangeItems);
 
-      for (const match of passedAllThree.slice(0, MAX_MATCHES_PER_RUN)) {
-        const { stock, quote, marketCapCr } = match;
+      const hitRecord = {
+        symbol: stock.symbol,
+        name: stock.name,
+        currentPrice: quote.currentPrice,
+        allTimeHigh: quote.allTimeHigh,
+        drawdownPct: quote.drawdownPct,
+        marketCapCategory: capCategory,
+        approxMarketCapCr: mcapCr,
+        approxMarketCapFormatted: capFormatted,
+        overallNewsStatus: newsReport.overallNewsStatus,
+        newsCount: newsReport.newsCount,
+        headlines: newsReport.headlines,
+        timeIST: timeStrIST,
+      };
 
-        const symbolLockKey = `strict4gate_v4_sent_${todayStr}_${stock.symbol}`;
-        const alreadySentGlobal = await getStateValue(symbolLockKey, kv, baseOrigin);
-        if (alreadySentGlobal) {
-          alertedSymbols.add(stock.symbol);
-          continue;
-        }
+      existingHits.push(hitRecord);
+      newHits.push(hitRecord);
+      alertedSymbols.add(stock.symbol);
+      hitsUpdated = true;
 
-        await setStateValue(symbolLockKey, timeStrIST, 172800, kv, baseOrigin, true);
+      if (token && chatIds.length > 0) {
+        const newsLines =
+          newsReport.headlines.length > 0
+            ? newsReport.headlines
+                .map(
+                  (h) =>
+                    `• <b>${h.sentiment}</b> (${h.source}): ${h.title}${
+                      h.link ? ` (<a href="${h.link}">Link</a>)` : ""
+                    }`
+                )
+                .join("\n")
+            : "• <b>⚪ NO NEWS</b> — No news in the past 2 days.";
 
-        const newsReport = await checkStockMarketNews(stock, exchangeItems);
+        const msg =
+          `📉 <b>NSE -90%+ & ₹20+ ALERT (${quote.drawdownPct}%)</b>\n` +
+          `🏢 <b>${stock.name}</b> (<code>${stock.symbol}</code>)\n` +
+          `🏷️ <b>Category:</b> ${capFormatted}\n` +
+          `💰 <b>CMP:</b> ₹${quote.currentPrice} | <b>ATH:</b> ₹${quote.allTimeHigh}\n` +
+          `🕒 ${timeStrIST} IST\n\n` +
+          `📰 <b>News Status (48h):</b> ${newsReport.overallNewsStatus}\n` +
+          `${newsLines}`;
 
-        const hitRecord = {
-          symbol: stock.symbol,
-          name: stock.name,
-          currentPrice: quote.currentPrice,
-          allTimeHigh: quote.allTimeHigh,
-          drawdownPct: quote.drawdownPct,
-          approxMarketCapCr: marketCapCr,
-          approxMarketCapFormatted: formatMarketCap(marketCapCr),
-          overallNewsStatus: newsReport.overallNewsStatus,
-          newsCount: newsReport.newsCount,
-          headlines: newsReport.headlines,
-          timeIST: timeStrIST,
-        };
-
-        existingHits.push(hitRecord);
-        newHits.push(hitRecord);
-        alertedSymbols.add(stock.symbol);
-        hitsUpdated = true;
-
-        if (token && chatIds.length > 0) {
-          const newsLines =
-            newsReport.headlines.length > 0
-              ? newsReport.headlines
-                  .map(
-                    (h) =>
-                      `• <b>${h.sentiment}</b> (${h.source}): ${h.title}${
-                        h.link ? ` (<a href="${h.link}">Link</a>)` : ""
-                      }`
-                  )
-                  .join("\n")
-              : "• <b>⚪ NO NEWS</b> — No news in the past 2 days.";
-
-          const msg =
-            `📉 <b>NSE -90%+ | ₹20+ | MCap ₹1,000Cr+ ALERT (${quote.drawdownPct}%)</b>\n` +
-            `🏢 <b>${stock.name}</b> (<code>${stock.symbol}</code>)\n` +
-            `💰 <b>CMP:</b> ₹${quote.currentPrice} | <b>ATH:</b> ₹${quote.allTimeHigh}\n` +
-            `🏦 <b>Approx Market Cap:</b> ${formatMarketCap(marketCapCr)}\n` +
-            `🕒 ${timeStrIST} IST\n\n` +
-            `📰 <b>News Status (48h):</b> ${newsReport.overallNewsStatus}\n` +
-            `${newsLines}`;
-
-          const sent = await sendTelegramAlert(token, chatIds, msg);
-          if (sent > 0) newAlertsSent++;
-        }
+        const sent = await sendTelegramAlert(token, chatIds, msg);
+        if (sent > 0) newAlertsSent++;
       }
     }
   }
@@ -614,7 +619,7 @@ async function runStrictFourGateScan(env, customBatchSize = null, baseOrigin = "
 
   return {
     status: "executed",
-    mode: "STRICT_4_GATE_MCAP1000CR_CMP20_V4",
+    mode: "STRICT_3_GATE_CAP_TIER_CMP20",
     dateIST: todayStr,
     timeIST: timeStrIST,
     activeEqStocksCount: totalStocks,
@@ -623,7 +628,7 @@ async function runStrictFourGateScan(env, customBatchSize = null, baseOrigin = "
     deferredForSubrequestSafety: deferredMoreMatches,
     gate1FailedAboveMinus90: gate1Failed,
     gate2FailedBelowOrEqual20: gate2Failed,
-    gate3FailedBelow1000CrMcap: gate3FailedMcap,
+    passedGate1And2Count: passedGate1And2.length,
     newTelegramAlertsSent: newAlertsSent,
     totalHitsToday: existingHits.length,
     newHitsInThisBatch: newHits,
@@ -633,7 +638,7 @@ async function runStrictFourGateScan(env, customBatchSize = null, baseOrigin = "
 export default {
   async scheduled(event, env, ctx) {
     ctx.waitUntil(
-      runStrictFourGateScan(env).catch((err) => console.error("Scheduled scan error:", err))
+      runStrictThreeGateScan(env).catch((err) => console.error("Scheduled scan error:", err))
     );
   },
 
@@ -647,7 +652,7 @@ export default {
 
       if (url.pathname === "/run") {
         const customBatch = parseInt(url.searchParams.get("batch") || "0", 10);
-        const res = await runStrictFourGateScan(
+        const res = await runStrictThreeGateScan(
           env,
           customBatch > 0 && customBatch <= 40 ? customBatch : null,
           baseOrigin
@@ -656,11 +661,11 @@ export default {
       }
 
       if (url.pathname === "/hits") {
-        const hitsRaw = await getStateValue(`strict4gate_v4_hits_${todayStr}`, kv, baseOrigin);
+        const hitsRaw = await getStateValue(`strict3gate_captier_hits_${todayStr}`, kv, baseOrigin);
         const hits = hitsRaw ? JSON.parse(hitsRaw) : [];
         return Response.json({
           dateIST: todayStr,
-          rule: "Gate 1: Drawdown <= -90% | Gate 2: CMP > ₹20 | Gate 3: Approx Market Cap >= ₹1,000 Cr | Gate 4: 48h Unblocked News",
+          rule: "Gate 1: Drawdown <= -90% | Gate 2: CMP > ₹20 | Tag: Large / Mid / Small Cap | Gate 3: 48h Unblocked News",
           totalHitsToday: hits.length,
           hits,
         });
@@ -679,10 +684,11 @@ export default {
         const passGate1 = quote.drawdownPct <= MIN_DRAWDOWN_PCT;
         const passGate2 = quote.currentPrice > MIN_CURRENT_PRICE;
         const mcapCr = await fetchMarketCapCrores(sym, quote.currentPrice);
-        const passGate3 = mcapCr !== null && mcapCr >= MIN_MARKET_CAP_CR;
+        const capCategory = getMarketCapCategory(mcapCr);
+        const capFormatted = formatMarketCapWithTier(mcapCr);
 
         let newsReport = null;
-        if (passGate1 && passGate2 && passGate3) {
+        if (passGate1 && passGate2) {
           const exchangeItems = await fetchExchangeFeeds();
           newsReport = await checkStockMarketNews(
             { symbol: sym, name: sym, normName: normalizeText(sym) },
@@ -693,41 +699,41 @@ export default {
         return Response.json({
           symbol: sym,
           quote,
+          marketCapCategory: capCategory,
           approxMarketCapCr: mcapCr,
-          approxMarketCapFormatted: formatMarketCap(mcapCr),
+          approxMarketCapFormatted: capFormatted,
           gate1PassMinus90OrLower: passGate1,
           gate2PassAbove20: passGate2,
-          gate3PassMarketCap1000CrPlus: passGate3,
-          passedAllGates: passGate1 && passGate2 && passGate3,
-          newsReport: newsReport || "Skipped Gate 4 because Gate 1, 2, or 3 did not pass",
+          passedAllGates: passGate1 && passGate2,
+          newsReport: newsReport || "Skipped Gate 3 because Gate 1 or Gate 2 did not pass",
         });
       }
 
       if (url.pathname === "/reset") {
-        await setStateValue("strict4gate_v4_cursor_idx", "0", 172800, kv, baseOrigin, true);
+        await setStateValue("strict3gate_captier_cursor_idx", "0", 172800, kv, baseOrigin, true);
         return Response.json({ status: "cursor_reset_to_0" });
       }
 
       if (url.pathname === "/status") {
-        const cursor = (await getStateValue("strict4gate_v4_cursor_idx", kv, baseOrigin)) || "0";
-        const hitsRaw = await getStateValue(`strict4gate_v4_hits_${todayStr}`, kv, baseOrigin);
+        const cursor = (await getStateValue("strict3gate_captier_cursor_idx", kv, baseOrigin)) || "0";
+        const hitsRaw = await getStateValue(`strict3gate_captier_hits_${todayStr}`, kv, baseOrigin);
         const hitsCount = hitsRaw ? JSON.parse(hitsRaw).length : 0;
         return Response.json({
           status: "ok",
-          mode: "STRICT_4_GATE_MCAP1000CR_CMP20_V4",
+          mode: "STRICT_3_GATE_CAP_TIER_CMP20",
           currentIST: istNow.toISOString().replace("T", " ").slice(0, 19),
           batchSizePerMinute: BATCH_SIZE,
           gate1Rule: `Drawdown <= ${MIN_DRAWDOWN_PCT}%`,
           gate2Rule: `Current Price > ₹${MIN_CURRENT_PRICE}`,
-          gate3Rule: `Approx Market Cap >= ₹${MIN_MARKET_CAP_CR} Cr`,
-          gate4Rule: "48h Unblocked Exchange + Market News (explicitly shows ⚪ NO NEWS if empty)",
+          capTagRule: "Displays LARGE CAP (>= ₹85,000 Cr), MID CAP (>= ₹28,000 Cr), or SMALL CAP (< ₹28,000 Cr) without blocking",
+          gate3Rule: "48h Unblocked Exchange + Market News (explicitly shows ⚪ NO NEWS if empty)",
           currentCursor: Number(cursor),
           totalHitsToday: hitsCount,
         });
       }
 
       return new Response(
-        `NSE Strict 4-Gate (38/min | Drawdown <= -90% | CMP > ₹20 | Approx Market Cap >= ₹1,000 Cr) Worker Active.\nEndpoints: /run | /hits | /check?symbol=SAMMAANCAP | /status | /reset`,
+        `NSE Strict 3-Gate (38/min | Drawdown <= -90% | CMP > ₹20 | Shows LARGE / MID / SMALL CAP) Worker Active.\nEndpoints: /run | /hits | /check?symbol=SAMMAANCAP | /status | /reset`,
         { status: 200, headers: { "Content-Type": "text/plain" } }
       );
     } catch (err) {
