@@ -7,7 +7,7 @@ const NSE_GNEWS_RSS_URL = new URL(
 ).href;
 
 // Corporate catalyst keywords whitelist
-// (Excluded: M&A, Demergers, Joint Ventures, Fundraising, QIP, Rights Issue, Preferential, Allotment, Security, Promoter/Insider, Orders/Contracts)
+// (Excluded: M&A, Demergers, Joint Ventures, Fundraising, QIP, Rights Issue, Preferential, Allotment, Security, Promoter/Insider, Orders/Contracts, Credit Ratings)
 const ALLOWED_KEYWORDS = [
   "result",
   "results",
@@ -15,8 +15,6 @@ const ALLOWED_KEYWORDS = [
   "revenue",
   "profit",
   "loss",
-  "rating",
-  "credit rating",
   "dividend",
   "devident",
   "bonus",
@@ -304,9 +302,6 @@ function classifyFiling(title, description, source = "BSE", eqMaster = null) {
     "incurred loss",
     "loss of",
     "decline",
-    "downgrade",
-    "downgraded",
-    "negative outlook",
     "default",
     "fraud",
     "penalty",
@@ -325,9 +320,6 @@ function classifyFiling(title, description, source = "BSE", eqMaster = null) {
   const goodSignals = [
     "profit",
     "net profit",
-    "upgrade",
-    "upgraded",
-    "positive outlook",
     "dividend",
     "devident",
     "bonus",
@@ -362,8 +354,6 @@ function classifyFiling(title, description, source = "BSE", eqMaster = null) {
   } else if (text.includes("surveillance") || text.includes("circuit") || text.includes("asm") || text.includes("gsm")) {
     sentimentPrefix = "🔴 BAD NEWS";
     categoryLabel = "EXCHANGE SURVEILLANCE / CIRCUIT";
-  } else if (text.includes("rating") || text.includes("credit rating")) {
-    categoryLabel = "CREDIT RATING UPDATE";
   } else if (text.includes("result") || text.includes("financial") || text.includes("revenue") || text.includes("profit") || text.includes("loss")) {
     categoryLabel = "FINANCIAL RESULTS";
   } else if (text.includes("dividend") || text.includes("devident")) {
@@ -667,7 +657,7 @@ export default {
     }
 
     return new Response(
-      `BSE/NSE Corporate News Telegram Worker is active.\nPrefixes: 🟢 GOOD NEWS | 🔴 BAD NEWS | 🟡 CATALYST NEWS\nCategories: Results, Credit Ratings, Dividends, Bonus/Split, Buybacks, Capex/USFDA, Bulk/Block Deals, Surveillance\nEndpoints: /status | /history | /seed | /run | /debug`,
+      `BSE/NSE Corporate News Telegram Worker is active.\nPrefixes: 🟢 GOOD NEWS | 🔴 BAD NEWS | 🟡 CATALYST NEWS\nCategories: Results, Dividends, Bonus/Split, Buybacks, Capex/USFDA, Bulk/Block Deals, Surveillance\nEndpoints: /status | /history | /seed | /run | /debug`,
       { status: 200, headers: { "Content-Type": "text/plain" } }
     );
   },
