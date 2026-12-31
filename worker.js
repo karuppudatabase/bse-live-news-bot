@@ -4,7 +4,7 @@ const NSE_RSS_URL = "https://nsearchives.nseindia.com/content/RSS/Online_announc
 
 // Strict 3-Gate Thresholds
 const MIN_DRAWDOWN_PCT = -90.0; // Gate 1: Must be -90.0% or lower from ATH
-const MIN_CURRENT_PRICE = 50.0; // Gate 2: Current price must be strictly above ₹50
+const MIN_CURRENT_PRICE = 20.0; // Gate 2: Current price must be strictly above ₹50
 
 // Maximum safe batch size on Cloudflare Free Plan (46 Yahoo calls + 4 news/telegram calls = 50 subrequest cap)
 const BATCH_SIZE = 46;
