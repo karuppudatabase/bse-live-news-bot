@@ -7,7 +7,7 @@ const MIN_DRAWDOWN_PCT = -90.0; // Gate 1: Drawdown <= -90.0% from All-Time High
 const MIN_CURRENT_PRICE = 20.0; // Gate 2: Current price strictly above ₹20 (CMP > ₹20)
 
 // Batch 30: Strict sequential order (Batch 1/83 -> Batch 2/83 -> Batch 3/83 ... Batch 83/83)
-// Checks 30 stocks per minute and delivers all matched stocks in that batch together before moving to the next batch
+// No repeat blocking: every cycle re-alerts all matching stocks with latest live price, MCap, and news
 const BATCH_SIZE = 30;
 const MAX_MATCHES_PER_RUN = 30;
 
@@ -168,8 +168,8 @@ function interleaveAllLetters(stocks) {
 }
 
 async function getNseEqMasterList(kv, todayStr, baseOrigin) {
-  const kvKey = `nse_eq_batch30_v6_${todayStr}`;
-  const fallbackKey = "nse_eq_batch30_v6_latest";
+  const kvKey = `nse_eq_batch30_noblock_${todayStr}`;
+  const fallbackKey = "nse_eq_batch30_noblock_latest";
 
   const cachedRaw = await getStateValue(kvKey, kv, baseOrigin);
   if (cachedRaw) return JSON.parse(cachedRaw);
@@ -518,8 +518,9 @@ async function sendTelegramDigestChunks(token, chatIds, headerText, blocks, foot
   return sentCount;
 }
 
-// Strict Sequential Batch Order: Completes Batch 1 (0-29) & hits Telegram -> then Batch 2 (30-59) -> Batch 3 (60-89)...
-async function runStrictOrderBatch30Scan(env, baseOrigin = "https://bse-live-news-bot.karuppasamyvadivelsvbt1234.workers.dev") {
+// Strict Sequential Batch Order with NO repeat blocking:
+// Batch 1/83 -> Batch 2/83 -> ... -> Batch 83/83 -> wraps back to Batch 1/83 and re-alerts all matches
+async function runStrictOrderNoBlockScan(env, baseOrigin = "https://bse-live-news-bot.karuppasamyvadivelsvbt1234.workers.dev") {
   const kv = getKv(env);
   const istNow = getIstDate();
   const todayStr = istNow.toISOString().slice(0, 10).replace(/-/g, "");
@@ -529,8 +530,8 @@ async function runStrictOrderBatch30Scan(env, baseOrigin = "https://bse-live-new
   const totalStocks = stocks.length;
   const totalBatches = Math.ceil(totalStocks / BATCH_SIZE);
 
-  const cursorKey = "nse_batch30_v6_cursor_idx";
-  const hitsKey = `nse_batch30_v6_hits_${todayStr}`;
+  const cursorKey = "nse_batch30_noblock_cursor_idx";
+  const hitsKey = `nse_batch30_noblock_hits_${todayStr}`;
 
   const [cursorRaw, hitsRaw] = await Promise.all([
     getStateValue(cursorKey, kv, baseOrigin),
@@ -573,19 +574,16 @@ async function runStrictOrderBatch30Scan(env, baseOrigin = "https://bse-live-new
   }
 
   const existingHits = hitsRaw ? JSON.parse(hitsRaw) : [];
-  const alertedSymbols = new Set(existingHits.map((h) => h.symbol));
   const newHits = [];
   let newAlertsSent = 0;
   let hitsUpdated = false;
 
-  const unalertedMatches = passedGate1And2.filter((m) => !alertedSymbols.has(m.stock.symbol));
-
-  // Step 2: Gather Market Cap & 48h News for all queued matches in this batch and send together
-  if (unalertedMatches.length > 0) {
+  // Step 2: Gather Market Cap & 48h News for all matched stocks (NO repeat blocking) and send together
+  if (passedGate1And2.length > 0) {
     const exchangeItems = await fetchExchangeFeeds();
     const { token, chatIds } = getTelegramConfig(env);
 
-    const targets = unalertedMatches.slice(0, MAX_MATCHES_PER_RUN);
+    const targets = passedGate1And2.slice(0, MAX_MATCHES_PER_RUN);
     const [mcapList, newsReports] = await Promise.all([
       Promise.all(
         targets.map((m, idx) =>
@@ -605,14 +603,6 @@ async function runStrictOrderBatch30Scan(env, baseOrigin = "https://bse-live-new
       const { stock, quote } = targets[i];
       const currentMcapCr = mcapList[i];
       const newsReport = newsReports[i];
-
-      const symLockKey = `nse_batch30_v6_sent_${todayStr}_${stock.symbol}`;
-      const alreadySent = await getStateValue(symLockKey, kv, baseOrigin);
-      if (alreadySent) {
-        alertedSymbols.add(stock.symbol);
-        continue;
-      }
-      await setStateValue(symLockKey, timeStrIST, 172800, kv, baseOrigin, true);
 
       const currentCapCategory = getMarketCapCategory(currentMcapCr);
       const currentMcapFormatted = formatMarketCap(currentMcapCr);
@@ -641,7 +631,6 @@ async function runStrictOrderBatch30Scan(env, baseOrigin = "https://bse-live-new
 
       existingHits.push(hitRecord);
       newHits.push(hitRecord);
-      alertedSymbols.add(stock.symbol);
       hitsUpdated = true;
 
       const topHeadline =
@@ -672,12 +661,12 @@ async function runStrictOrderBatch30Scan(env, baseOrigin = "https://bse-live-new
   // Step 3: Save completed cursor so Batch N+1 runs strictly next
   await setStateValue(cursorKey, String(nextCursor), 172800, kv, baseOrigin, true);
   if (hitsUpdated) {
-    await setStateValue(hitsKey, JSON.stringify(existingHits), 172800, kv, baseOrigin, true);
+    await setStateValue(hitsKey, JSON.stringify(existingHits.slice(-200)), 172800, kv, baseOrigin, true);
   }
 
   return {
     status: "executed",
-    mode: "STRICT_ORDER_BATCH_30_V6",
+    mode: "STRICT_ORDER_BATCH_30_NO_BLOCK_V8",
     dateIST: todayStr,
     timeIST: timeStrIST,
     completedBatch: `${currentBatchNum} of ${totalBatches}`,
@@ -698,7 +687,7 @@ async function runStrictOrderBatch30Scan(env, baseOrigin = "https://bse-live-new
 export default {
   async scheduled(event, env, ctx) {
     ctx.waitUntil(
-      runStrictOrderBatch30Scan(env, "https://bse-live-news-bot.karuppasamyvadivelsvbt1234.workers.dev").catch((err) =>
+      runStrictOrderNoBlockScan(env, "https://bse-live-news-bot.karuppasamyvadivelsvbt1234.workers.dev").catch((err) =>
         console.error("Scheduled scan error:", err)
       )
     );
@@ -713,12 +702,12 @@ export default {
       const todayStr = istNow.toISOString().slice(0, 10).replace(/-/g, "");
 
       if (url.pathname === "/run") {
-        const res = await runStrictOrderBatch30Scan(env, baseOrigin);
+        const res = await runStrictOrderNoBlockScan(env, baseOrigin);
         return Response.json(res);
       }
 
       if (url.pathname === "/reset") {
-        await setStateValue("nse_batch30_v6_cursor_idx", "0", 172800, kv, baseOrigin, true);
+        await setStateValue("nse_batch30_noblock_cursor_idx", "0", 172800, kv, baseOrigin, true);
         return Response.json({
           status: "reset_complete",
           nextBatch: "1 of 83",
@@ -727,11 +716,11 @@ export default {
       }
 
       if (url.pathname === "/hits") {
-        const hitsRaw = await getStateValue(`nse_batch30_v6_hits_${todayStr}`, kv, baseOrigin);
+        const hitsRaw = await getStateValue(`nse_batch30_noblock_hits_${todayStr}`, kv, baseOrigin);
         const hits = hitsRaw ? JSON.parse(hitsRaw) : [];
         return Response.json({
           dateIST: todayStr,
-          rule: "Strict Order Batch 30 (Batch 1/83 -> 83/83) | Drawdown <= -90% | CMP > ₹20 | Current & Prev Top MCap + Large/Mid/Small Cap | 48h Unblocked News",
+          rule: "Strict Order Batch 30 (No Repeat Blocking) | Drawdown <= -90% | CMP > ₹20 | Current & Prev Top MCap + Large/Mid/Small Cap | 48h Unblocked News",
           totalHitsToday: hits.length,
           hits,
         });
@@ -781,18 +770,19 @@ export default {
       }
 
       if (url.pathname === "/status") {
-        const cursorRaw = await getStateValue("nse_batch30_v6_cursor_idx", kv, baseOrigin);
+        const cursorRaw = await getStateValue("nse_batch30_noblock_cursor_idx", kv, baseOrigin);
         const cursor = cursorRaw ? parseInt(cursorRaw, 10) : 0;
         const nextBatchNum = Math.floor(cursor / BATCH_SIZE) + 1;
-        const hitsRaw = await getStateValue(`nse_batch30_v6_hits_${todayStr}`, kv, baseOrigin);
+        const hitsRaw = await getStateValue(`nse_batch30_noblock_hits_${todayStr}`, kv, baseOrigin);
         const hitsCount = hitsRaw ? JSON.parse(hitsRaw).length : 0;
         return Response.json({
           status: "ok",
-          mode: "STRICT_ORDER_BATCH_30_V6",
+          mode: "STRICT_ORDER_BATCH_30_NO_BLOCK_V8",
           currentIST: istNow.toISOString().replace("T", " ").slice(0, 19),
           batchSizePerMinute: BATCH_SIZE,
           nextScheduledBatch: `${nextBatchNum} of 83`,
           currentCursor: cursor,
+          repeatBlocking: "DISABLED (re-alerts every cycle)",
           gate1Rule: `Drawdown <= ${MIN_DRAWDOWN_PCT}%`,
           gate2Rule: `Current Price > ₹${MIN_CURRENT_PRICE}`,
           marketCapDisplay: "Current MCap + Prev Top MCap (ATH) with LARGE CAP / MID CAP / SMALL CAP",
@@ -802,7 +792,7 @@ export default {
       }
 
       return new Response(
-        `NSE Strict-Order Batch-30 Scanner V6 Active (Batch 1/83 -> 2/83 -> 3/83 ... 83/83 | Drawdown <= -90% | CMP > ₹20).\nEndpoints: /run | /reset | /hits | /check?symbol=SAMMAANCAP | /status`,
+        `NSE Strict-Order Batch-30 No-Block Scanner V8 Active (Batch 1/83 -> 83/83 -> loops continuously without repeat blocking | Drawdown <= -90% | CMP > ₹20).\nEndpoints: /run | /reset | /hits | /check?symbol=SAMMAANCAP | /status`,
         { status: 200, headers: { "Content-Type": "text/plain" } }
       );
     } catch (err) {
