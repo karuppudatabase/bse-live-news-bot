@@ -6,45 +6,15 @@ const NSE_GNEWS_RSS_URL = new URL(
   "https://news.google.com"
 ).href;
 
-// Drawdown scanner & global price threshold configuration
+// Strict 3-Gate Sequential Scanner Configuration
+// Gate 1: Drawdown <= -90.0% from All-Time High
+// Gate 2: Current Market Price (CMP) > ₹50.0
+// Gate 3: Unblocked Market & Exchange News Check (🟢 GOOD NEWS / 🔴 BAD NEWS / 🟡 MARKET NEWS / ⚪ NO NEWS)
 const MIN_DRAWDOWN_PCT = -90.0;
 const MIN_CURRENT_PRICE = 50.0;
-const BATCH_SIZE = 20;
-const MAX_MATCHES_PER_RUN = 6;
+const BATCH_SIZE = 25;
+const MAX_MATCHES_PER_RUN = 8;
 
-// Corporate catalyst keywords whitelist for general news stream
-// (Excluded: M&A, Demergers, Joint Ventures, Fundraising, QIP, Rights Issue, Preferential, Allotment, Security, Promoter/Insider, Orders/Contracts, Credit Ratings)
-const ALLOWED_KEYWORDS = [
-  "result",
-  "results",
-  "financial",
-  "revenue",
-  "profit",
-  "loss",
-  "dividend",
-  "devident",
-  "bonus",
-  "split",
-  "sub-division",
-  "buyback",
-  "capex",
-  "capacity",
-  "commissioning",
-  "commercial production",
-  "usfda",
-  "approval",
-  "launch",
-  "bulk deal",
-  "block deal",
-  "surveillance",
-  "circuit",
-  "event",
-  "events",
-  "announcement",
-  "report",
-];
-
-// Specific suspended, SME, or ETF/MF scrips/symbols to always ignore
 const BLOCKED_SCRIPS = [
   "533400",
   "FCONSUMER",
@@ -53,55 +23,6 @@ const BLOCKED_SCRIPS = [
   "DYNAMIC SERVICES",
   "544846",
   "534673",
-  "530907",
-  "545045",
-];
-
-// Restricted / Surveillance / SME / Z-group suffixes to block if present in text
-const BLOCKED_SERIES_REGEX = /-(BE|BZ|BL|BT|SM|ST|SZ|IT|Z)\b/i;
-
-// ETF / Mutual Fund / Fixed Term Plan / Index Fund / REIT / InvIT / Scheme patterns to block
-const BLOCKED_INSTRUMENT_REGEX = /\b(ETF|ETFS|MUTUAL FUND|FIXED TERM PLAN|FIXED MATURITY PLAN|FMP|INDEX FUND|FOF|FUND OF FUNDS|LIQUIDBEES|GOLD BEES|SILVER BEES|NIFTY BEES|BANK BEES|REIT|INVIT|AMC|SCHEME|DIRECT PLAN|REGULAR PLAN|GROWTH OPTION|DIVIDEND PAYOUT|DIVIDEND REINVESTMENT|IDCW)\b/i;
-
-// Routine compliance noise, ETF/MF NAV, & insolvency phrases blocked for general corporate news
-const BLOCKED_PHRASES = [
-  "nav as on",
-  "nav as of",
-  "daily nav",
-  "net asset value",
-  "fixed term plan",
-  "fixed maturity plan",
-  "dividend payout",
-  "dividend reinvestment",
-  "scheme information document",
-  "statement of additional information",
-  "key information memorandum",
-  "idcw",
-  "closure of trading window",
-  "trading window",
-  "newspaper publication",
-  "newspaper advertisement",
-  "loss of share certificate",
-  "duplicate share",
-  "re-lodgement",
-  "regulation 57",
-  "regulation 60(2)",
-  "non-convertible debenture",
-  "interest payment",
-  "principal payment",
-  "order passed",
-  "clarification regarding disclosure of order",
-  "clarification on price movement",
-  // Suspended / NCLT insolvency (CIRP) filings
-  "corporate insolvency",
-  "cirp",
-  "resolution professional",
-  "committee of creditors",
-  "insolvency and bankruptcy",
-  "ibbi",
-  "liquidation",
-  "debt",
-  "price",
 ];
 
 function getKv(env) {
@@ -158,7 +79,7 @@ function parseCsvLine(line) {
   return cols;
 }
 
-// Fetch & cache NSE EQUITY_L.csv once per day with permanent backup fallback
+// Fetch & cache NSE EQUITY_L.csv once per day with permanent KV backup fallback
 async function getActiveEqMasterList(kv, todayStr) {
   const kvKey = `nse_eq_master_full_${todayStr}`;
   const backupKey = "nse_eq_master_full_latest";
@@ -166,19 +87,11 @@ async function getActiveEqMasterList(kv, todayStr) {
   const cachedRaw = await kv.get(kvKey);
   if (cachedRaw) {
     const parsed = JSON.parse(cachedRaw);
-    const eqByNorm = new Map();
-    for (const s of parsed.eqStocks) {
-      eqByNorm.set(s.normName, s);
-    }
     return {
       loaded: true,
       fromCache: true,
       eqCount: parsed.eqStocks.length,
-      nonEqCount: parsed.nonEq.length,
       eqStocks: parsed.eqStocks,
-      eqByNorm,
-      eqSet: new Set(parsed.eqStocks.map((s) => s.normName)),
-      nonEqSet: new Set(parsed.nonEq),
     };
   }
 
@@ -202,7 +115,6 @@ async function getActiveEqMasterList(kv, todayStr) {
         const seriesIdx = headers.findIndex((h) => h === "SERIES");
 
         const eqStocks = [];
-        const nonEqList = [];
 
         for (let i = 1; i < lines.length; i++) {
           const cols = parseCsvLine(lines[i]);
@@ -212,35 +124,22 @@ async function getActiveEqMasterList(kv, todayStr) {
           const norm = normalizeCompanyName(compName);
           if (!symbol || !norm) continue;
 
-          if (series === "EQ") {
-            if (!BLOCKED_SCRIPS.includes(symbol)) {
-              eqStocks.push({ symbol, name: compName, normName: norm });
-            }
-          } else {
-            nonEqList.push(norm);
+          if (series === "EQ" && !BLOCKED_SCRIPS.includes(symbol)) {
+            eqStocks.push({ symbol, name: compName, normName: norm });
           }
         }
 
-        const payload = JSON.stringify({ eqStocks, nonEq: nonEqList });
+        const payload = JSON.stringify({ eqStocks });
         await Promise.all([
           kv.put(kvKey, payload, { expirationTtl: 172800 }),
           kv.put(backupKey, payload),
         ]);
 
-        const eqByNorm = new Map();
-        for (const s of eqStocks) {
-          eqByNorm.set(s.normName, s);
-        }
-
         return {
           loaded: true,
           fromCache: false,
           eqCount: eqStocks.length,
-          nonEqCount: nonEqList.length,
           eqStocks,
-          eqByNorm,
-          eqSet: new Set(eqStocks.map((s) => s.normName)),
-          nonEqSet: new Set(nonEqList),
         };
       }
     }
@@ -251,20 +150,12 @@ async function getActiveEqMasterList(kv, todayStr) {
   const backupRaw = await kv.get(backupKey);
   if (backupRaw) {
     const parsed = JSON.parse(backupRaw);
-    const eqByNorm = new Map();
-    for (const s of parsed.eqStocks) {
-      eqByNorm.set(s.normName, s);
-    }
     return {
       loaded: true,
       fromCache: true,
       fromBackup: true,
       eqCount: parsed.eqStocks.length,
-      nonEqCount: parsed.nonEq.length,
       eqStocks: parsed.eqStocks,
-      eqByNorm,
-      eqSet: new Set(parsed.eqStocks.map((s) => s.normName)),
-      nonEqSet: new Set(parsed.nonEq),
     };
   }
 
@@ -272,11 +163,7 @@ async function getActiveEqMasterList(kv, todayStr) {
     loaded: false,
     fromCache: false,
     eqCount: 0,
-    nonEqCount: 0,
     eqStocks: [],
-    eqByNorm: new Map(),
-    eqSet: new Set(),
-    nonEqSet: new Set(),
   };
 }
 
@@ -306,152 +193,7 @@ function extractLink(block) {
   return hrefMatch ? decodeXmlEntities(hrefMatch[1]) : "";
 }
 
-function matchActiveNseEqStock(title, eqMaster) {
-  if (!eqMaster || !eqMaster.loaded) return null;
-  const cleanCompanyPart = title.split(" - ")[0].split(" | ")[0];
-  const normCompany = normalizeCompanyName(cleanCompanyPart);
-  if (!normCompany) return null;
-  if (eqMaster.nonEqSet.has(normCompany) && !eqMaster.eqSet.has(normCompany)) {
-    return null;
-  }
-  return eqMaster.eqByNorm.get(normCompany) || null;
-}
-
-function isTradableEquity(title, description, source, eqMaster) {
-  const upperTitle = title.toUpperCase();
-  const upperCombined = `${title} ${description}`.toUpperCase();
-
-  if (BLOCKED_SCRIPS.some((s) => upperTitle.includes(s))) {
-    return { valid: false, reason: "blocked_scrip" };
-  }
-
-  if (BLOCKED_INSTRUMENT_REGEX.test(upperCombined)) {
-    return { valid: false, reason: "blocked_etf_or_mutual_fund" };
-  }
-
-  if (BLOCKED_SERIES_REGEX.test(upperCombined)) {
-    return { valid: false, reason: "blocked_series_suffix" };
-  }
-
-  const scripMatch = title.match(/\((\d{6})\)/);
-  if (scripMatch && scripMatch[1].startsWith("9")) {
-    return { valid: false, reason: "debt_scrip" };
-  }
-
-  if (eqMaster && eqMaster.loaded) {
-    const matchedEq = matchActiveNseEqStock(title, eqMaster);
-    if (!matchedEq) {
-      return { valid: false, reason: "not_active_nse_EQ_series" };
-    }
-    return { valid: true, nseStock: matchedEq };
-  }
-
-  return { valid: true, nseStock: null };
-}
-
-function classifyFiling(title, description, source = "BSE", eqMaster = null) {
-  const equityCheck = isTradableEquity(title, description, source, eqMaster);
-  if (!equityCheck.valid) {
-    return { allowed: false, reason: equityCheck.reason };
-  }
-
-  const text = `${title} ${description}`.toLowerCase();
-
-  if (BLOCKED_PHRASES.some((phrase) => text.includes(phrase))) {
-    return { allowed: false, reason: "blocked_noise_or_nav" };
-  }
-
-  const matchedKeywords = ALLOWED_KEYWORDS.filter((kw) => text.includes(kw));
-  if (matchedKeywords.length === 0) {
-    return { allowed: false, reason: "no_allowed_keyword" };
-  }
-
-  const badSignals = [
-    "net loss",
-    "loss widens",
-    "incurred loss",
-    "loss of",
-    "decline",
-    "negative outlook",
-    "default",
-    "fraud",
-    "penalty",
-    "fine imposed",
-    "sebi order",
-    "show cause",
-    "suspension",
-    "asm",
-    "gsm",
-    "additional surveillance",
-    "graded surveillance",
-    "strike",
-    "shutdown",
-  ];
-
-  const goodSignals = [
-    "profit",
-    "net profit",
-    "positive outlook",
-    "dividend",
-    "devident",
-    "bonus",
-    "split",
-    "sub-division",
-    "buyback",
-    "capex",
-    "capacity",
-    "commissioning",
-    "commercial production",
-    "usfda",
-    "approval",
-    "launch",
-  ];
-
-  const isBad = badSignals.some((sig) => text.includes(sig));
-  const isGood = goodSignals.some((sig) => text.includes(sig));
-
-  let sentimentPrefix = "🟡 CATALYST NEWS";
-  if (isBad && !isGood) {
-    sentimentPrefix = "🔴 BAD NEWS";
-  } else if (isGood && !isBad) {
-    sentimentPrefix = "🟢 GOOD NEWS";
-  } else if (isBad && isGood) {
-    sentimentPrefix = "🔴 BAD NEWS";
-  }
-
-  let categoryLabel = "CORPORATE EVENT";
-  if (text.includes("bulk deal") || text.includes("block deal")) {
-    categoryLabel = "BULK / BLOCK DEAL";
-  } else if (text.includes("surveillance") || text.includes("circuit") || text.includes("asm") || text.includes("gsm")) {
-    sentimentPrefix = "🔴 BAD NEWS";
-    categoryLabel = "EXCHANGE SURVEILLANCE / CIRCUIT";
-  } else if (text.includes("result") || text.includes("financial") || text.includes("revenue") || text.includes("profit") || text.includes("loss")) {
-    categoryLabel = "FINANCIAL RESULTS";
-  } else if (text.includes("dividend") || text.includes("devident")) {
-    sentimentPrefix = "🟢 GOOD NEWS";
-    categoryLabel = "DIVIDEND UPDATE";
-  } else if (text.includes("bonus") || text.includes("split") || text.includes("sub-division")) {
-    sentimentPrefix = "🟢 GOOD NEWS";
-    categoryLabel = "BONUS / STOCK SPLIT";
-  } else if (text.includes("buyback")) {
-    sentimentPrefix = "🟢 GOOD NEWS";
-    categoryLabel = "SHARE BUYBACK";
-  } else if (text.includes("capex") || text.includes("capacity") || text.includes("commissioning") || text.includes("commercial production") || text.includes("usfda") || text.includes("approval") || text.includes("launch")) {
-    sentimentPrefix = "🟢 GOOD NEWS";
-    categoryLabel = "EXPANSION / REGULATORY APPROVAL";
-  }
-
-  const badge = `${sentimentPrefix} | ${categoryLabel}`;
-  return {
-    allowed: true,
-    sentiment: sentimentPrefix,
-    badge,
-    matchedKeywords,
-    nseStock: equityCheck.nseStock,
-  };
-}
-
-// Unblocked sentiment classifier for -90% drawdown stock news (never drops news)
+// Unblocked sentiment classifier for stocks that passed Gate 1 & Gate 2
 function classifyUnblockedMarketNews(title, description) {
   const text = `${title} ${description}`.toLowerCase();
 
@@ -489,6 +231,7 @@ function classifyUnblockedMarketNews(title, description) {
     "shutdown",
     "termination",
     "cancel",
+    "investigation",
   ];
 
   const goodSignals = [
@@ -549,7 +292,7 @@ async function fetchXmlFeed(url, sourceLabel, referer) {
 
     const rawText = await resp.text();
     if (!resp.ok) {
-      return { source: sourceLabel, ok: false, status: resp.status, snippet: rawText.slice(0, 180), items: [] };
+      return { source: sourceLabel, ok: false, status: resp.status, items: [] };
     }
 
     const blocks =
@@ -562,28 +305,24 @@ async function fetchXmlFeed(url, sourceLabel, referer) {
       const link = extractLink(block);
       const description = extractTag(block, "description") || extractTag(block, "summary");
       const pubDate = extractTag(block, "pubDate") || extractTag(block, "updated");
-      const guid = extractTag(block, "guid") || extractTag(block, "id") || link || `${sourceLabel}_${title}_${pubDate}`;
-
-      return { source: sourceLabel, guid, title, link, description, pubDate };
+      return { source: sourceLabel, title, link, description, pubDate };
     });
 
-    return { source: sourceLabel, ok: true, status: resp.status, snippet: rawText.slice(0, 180), items };
+    return { source: sourceLabel, ok: true, status: resp.status, items };
   } catch (err) {
-    return { source: sourceLabel, ok: false, status: 0, snippet: String(err), items: [] };
+    return { source: sourceLabel, ok: false, status: 0, items: [] };
   }
 }
 
-async function fetchAllFeeds() {
+async function fetchExchangeFeeds() {
   const [bse, nse] = await Promise.all([
     fetchXmlFeed(BSE_XML_URL, "BSE", "https://www.bseindia.com/"),
     fetchXmlFeed(NSE_RSS_URL, "NSE", "https://www.nseindia.com/"),
   ]);
 
-  let nseFallback = null;
   let nseItems = nse.items;
-
   if (nseItems.length === 0) {
-    nseFallback = await fetchXmlFeed(NSE_GNEWS_RSS_URL, "NSE-WEB", null);
+    const nseFallback = await fetchXmlFeed(NSE_GNEWS_RSS_URL, "NSE-WEB", null);
     nseItems = nseFallback.items;
   }
 
@@ -597,19 +336,7 @@ async function fetchAllFeeds() {
     combinedItems.push(item);
   }
 
-  const activeSources = [];
-  if (bse.items.length > 0) activeSources.push("BSE");
-  if (nse.items.length > 0) activeSources.push("NSE");
-  else if (nseFallback && nseFallback.items.length > 0) activeSources.push("NSE-WEB");
-
-  return {
-    activeSource: activeSources.length > 0 ? activeSources.join("+") : "NONE",
-    status: bse.status || nse.status,
-    items: combinedItems,
-    bseDebug: { status: bse.status, count: bse.items.length },
-    nseDebug: { status: nse.status, count: nse.items.length },
-    nseFallbackDebug: nseFallback ? { status: nseFallback.status, count: nseFallback.items.length } : null,
-  };
+  return combinedItems;
 }
 
 // Fetch historical max + live price from Yahoo Finance for NSE symbol
@@ -658,7 +385,7 @@ async function fetchStockDrawdown(symbol, hostIdx = 0) {
   }
 }
 
-// Check exchange feeds + Google News RSS for a specific stock without blocking any news
+// Gate 3: Check exchange feeds + Google News RSS without blocking any news
 async function checkStockMarketNews(stock, exchangeItems) {
   const matchedNews = [];
   const symRegex = new RegExp(`\\b${stock.symbol.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i");
@@ -739,15 +466,25 @@ async function sendTelegramAlert(token, chatIds, text) {
   return sentCount;
 }
 
-// 1. Sequential NSE -90% Drawdown Scanner (CMP > ₹50, runs 24/7 across all ~2,473 EQ stocks)
-async function processDrawdown90Scan(env, kv, eqMaster, exchangeItems, todayStr, timeStrIST, customBatchSize = null) {
+// Strict 3-Gate Sequential Scan Pipeline
+async function runStrict3GateScan(env, customBatchSize = null) {
+  const kv = getKv(env);
+  if (!kv) {
+    return { status: "error", reason: "Missing KV binding (configure NEWS_KV or MARKET_KV)" };
+  }
+
+  const istNow = getIstDate();
+  const todayStr = istNow.toISOString().slice(0, 10).replace(/-/g, "");
+  const timeStrIST = istNow.toISOString().slice(11, 19);
   const { token, chatIds } = getTelegramConfig(env);
+
+  const eqMaster = await getActiveEqMasterList(kv, todayStr);
   if (!eqMaster.loaded || eqMaster.eqStocks.length === 0) {
     return { status: "error", reason: "NSE EQUITY_L.csv not loaded" };
   }
 
-  const cursorKey = "drawdown90_cursor_idx";
-  const hitsKey = `drawdown90_hits_${todayStr}`;
+  const cursorKey = "strict3gate_cursor_idx";
+  const hitsKey = `strict3gate_hits_${todayStr}`;
 
   const [cursorRaw, hitsRaw] = await Promise.all([
     kv.get(cursorKey),
@@ -758,57 +495,76 @@ async function processDrawdown90Scan(env, kv, eqMaster, exchangeItems, todayStr,
   let startIdx = Number(cursorRaw) || 0;
   if (startIdx >= totalStocks) startIdx = 0;
 
-  const size = Math.min(30, Math.max(1, Number(customBatchSize) || BATCH_SIZE));
+  const size = Math.min(35, Math.max(1, Number(customBatchSize) || BATCH_SIZE));
   const endIdx = Math.min(startIdx + size, totalStocks);
   const batch = eqMaster.eqStocks.slice(startIdx, endIdx);
 
   const savedHits = hitsRaw ? JSON.parse(hitsRaw) : [];
   const alertedSymbolsToday = new Set(savedHits.map((h) => h.symbol));
 
+  // Fetch prices for the batch
   const quotes = await Promise.all(
     batch.map((stock, idx) => fetchStockDrawdown(stock.symbol, idx))
   );
 
-  const batchMatches = [];
+  let failedGate1Count = 0;
+  let failedGate2Count = 0;
+  const passedGate1And2 = [];
+
   for (let i = 0; i < batch.length; i++) {
     const q = quotes[i];
-    if (q && q.drawdownPct <= MIN_DRAWDOWN_PCT && q.currentPrice > MIN_CURRENT_PRICE) {
-      batchMatches.push({ stock: batch[i], quote: q });
+    if (!q) continue;
+
+    // Gate 1: Drawdown <= -90.0%
+    if (q.drawdownPct > MIN_DRAWDOWN_PCT) {
+      failedGate1Count++;
+      continue;
     }
+
+    // Gate 2: Current Price > ₹50.0
+    if (q.currentPrice <= MIN_CURRENT_PRICE) {
+      failedGate2Count++;
+      continue;
+    }
+
+    passedGate1And2.push({ stock: batch[i], quote: q });
   }
+
+  // Only fetch BSE/NSE feeds if at least 1 new stock passed Gate 1 & Gate 2
+  const unalertedMatches = passedGate1And2.filter((m) => !alertedSymbolsToday.has(m.stock.symbol));
+  const exchangeItems = unalertedMatches.length > 0 ? await fetchExchangeFeeds() : [];
 
   let processedCount = 0;
   let alertsSent = 0;
   let hitsUpdated = false;
   let deferredRemaining = false;
 
-  for (const match of batchMatches) {
-    if (alertedSymbolsToday.has(match.stock.symbol)) {
-      continue;
-    }
-
+  for (const match of unalertedMatches) {
     if (processedCount >= MAX_MATCHES_PER_RUN) {
       deferredRemaining = true;
       break;
     }
 
     processedCount++;
+
+    // Gate 3: Check unblocked exchange & market news
     const newsResult = await checkStockMarketNews(match.stock, exchangeItems);
 
-    let newsSection = `📰 <b>News Status:</b> ⚪ NO NEWS — No recent exchange or market news found.`;
+    let newsSection = `📰 <b>Gate 3 (News):</b> ⚪ NO NEWS — No recent exchange or market news found.`;
     if (newsResult.hasNews) {
       const lines = newsResult.items.map((n) => {
         const cleanTitle = escapeHtml(n.title);
         const linkPart = n.link ? ` (<a href="${n.link}">Source</a>)` : "";
         return `• ${n.sentiment}: ${cleanTitle}${linkPart}`;
       });
-      newsSection = `📰 <b>News Status:</b> ${newsResult.overallStatus}\n` + lines.join("\n");
+      newsSection = `📰 <b>Gate 3 (News):</b> ${newsResult.overallStatus}\n` + lines.join("\n");
     }
 
     const msg =
-      `📉 <b>NSE -90%+ DRAWDOWN ALERT (${match.quote.drawdownPct}%)</b>\n` +
+      `📉 <b>NSE 3-GATE MATCH (${match.quote.drawdownPct}%)</b>\n` +
       `🏢 <b>${escapeHtml(match.stock.name)}</b> (<code>${match.stock.symbol}</code>)\n` +
-      `💰 <b>CMP:</b> ₹${match.quote.currentPrice} (&gt; ₹${MIN_CURRENT_PRICE}) | <b>ATH:</b> ₹${match.quote.allTimeHigh}\n` +
+      `✅ <b>Gate 1:</b> ${match.quote.drawdownPct}% (&le; ${MIN_DRAWDOWN_PCT}%)\n` +
+      `✅ <b>Gate 2:</b> CMP ₹${match.quote.currentPrice} (&gt; ₹${MIN_CURRENT_PRICE}) | ATH ₹${match.quote.allTimeHigh}\n` +
       `🕒 ${timeStrIST} IST\n\n` +
       newsSection;
 
@@ -843,167 +599,25 @@ async function processDrawdown90Scan(env, kv, eqMaster, exchangeItems, todayStr,
   await Promise.all(kvWrites);
 
   return {
+    status: "executed",
+    mode: "STRICT_3_GATE_ONLY",
+    dateIST: todayStr,
+    timeIST: timeStrIST,
+    activeEqStocksCount: totalStocks,
     scannedRange: `${startIdx}-${endIdx - 1} of ${totalStocks}`,
     cursorNext: nextIdx,
     deferredForSubrequestSafety: deferredRemaining,
-    matchesInBatch: batchMatches.length,
-    newDrawdownAlertsSent: alertsSent,
-    totalDrawdownHitsToday: savedHits.length,
-  };
-}
-
-// 2. BSE/NSE Corporate Filings Stream (strictly active NSE EQ & CMP > ₹50, 08:00 AM - 09:00 PM IST)
-async function processCorporateAnnouncements(env, kv, eqMaster, feed, todayStr, timeStrIST, { seedOnly = false, bypassTimeGuard = false } = {}) {
-  const istNow = getIstDate();
-  const istMinutes = istNow.getUTCHours() * 60 + istNow.getUTCMinutes();
-
-  if (!bypassTimeGuard && (istMinutes < 480 || istMinutes > 1260)) {
-    return { skipped: true, reason: "Outside 08:00 AM - 09:00 PM IST window" };
-  }
-
-  const { token, chatIds } = getTelegramConfig(env);
-  if ((!token || chatIds.length === 0) && !seedOnly) {
-    return { skipped: true, reason: "Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID" };
-  }
-
-  const kvKey = `seen_sent_${todayStr}`;
-  const savedRaw = await kv.get(kvKey);
-  const savedEntries = savedRaw ? JSON.parse(savedRaw) : [];
-  const seenSentIds = new Set(savedEntries.map((entry) => (typeof entry === "string" ? entry : entry.id)));
-
-  let needsKvWrite = false;
-  let alertsSent = 0;
-  let filteredOut = 0;
-  let filteredBelow50 = 0;
-
-  const maxAlertsPerRun = Math.max(1, Math.floor(8 / Math.max(1, chatIds.length)));
-
-  for (const item of [...feed.items].reverse()) {
-    if (!item.guid || seenSentIds.has(item.guid)) continue;
-
-    const check = classifyFiling(item.title, item.description, item.source, eqMaster);
-    if (!check.allowed || !check.nseStock) {
-      filteredOut++;
-      continue;
-    }
-
-    if (seedOnly) {
-      seenSentIds.add(item.guid);
-      savedEntries.push({
-        id: item.guid,
-        source: item.source,
-        symbol: check.nseStock.symbol,
-        badge: "SEEDED",
-        title: item.title,
-        link: item.link,
-        timeIST: timeStrIST,
-      });
-      needsKvWrite = true;
-      continue;
-    }
-
-    if (alertsSent >= maxAlertsPerRun) continue;
-
-    const quote = await fetchStockDrawdown(check.nseStock.symbol, alertsSent);
-    if (!quote || quote.currentPrice <= MIN_CURRENT_PRICE) {
-      filteredBelow50++;
-      seenSentIds.add(item.guid);
-      savedEntries.push({
-        id: item.guid,
-        source: item.source,
-        symbol: check.nseStock.symbol,
-        badge: "SKIPPED_PRICE_BELOW_50",
-        price: quote ? quote.currentPrice : null,
-        title: item.title,
-        timeIST: timeStrIST,
-      });
-      needsKvWrite = true;
-      continue;
-    }
-
-    const msg =
-      `<b>${check.badge} (${item.source})</b>\n` +
-      `🏢 <b>${escapeHtml(item.title)}</b> (<code>${check.nseStock.symbol}</code>)\n` +
-      `💰 <b>CMP:</b> ₹${quote.currentPrice} | <b>ATH:</b> ₹${quote.allTimeHigh} (${quote.drawdownPct}%)\n` +
-      (item.pubDate ? `🕒 ${escapeHtml(item.pubDate)}\n\n` : "\n") +
-      (item.description ? `📝 ${escapeHtml(item.description.slice(0, 500))}\n\n` : "") +
-      (item.link ? `📄 <a href="${item.link}">Open Official ${item.source} Filing</a>` : "");
-
-    const delivered = await sendTelegramAlert(token, chatIds, msg);
-    if (delivered > 0) {
-      seenSentIds.add(item.guid);
-      savedEntries.push({
-        id: item.guid,
-        source: item.source,
-        symbol: check.nseStock.symbol,
-        price: quote.currentPrice,
-        badge: check.badge,
-        title: item.title,
-        link: item.link,
-        timeIST: timeStrIST,
-      });
-      alertsSent++;
-      needsKvWrite = true;
-    }
-  }
-
-  if (needsKvWrite) {
-    await kv.put(kvKey, JSON.stringify(savedEntries), { expirationTtl: 172800 });
-  }
-
-  return {
-    activeSource: feed.activeSource,
-    fetchedTotal: feed.items.length,
-    filteredOutNoiseOrNonEq: filteredOut,
-    filteredOutBelowPrice50: filteredBelow50,
-    newCorporateAlertsSent: alertsSent,
-    totalCorporateTrackedToday: savedEntries.length,
-  };
-}
-
-async function runCombinedCycle(env, options = {}) {
-  const kv = getKv(env);
-  if (!kv) {
-    return { status: "error", reason: "Missing KV binding (configure NEWS_KV or MARKET_KV)" };
-  }
-
-  const istNow = getIstDate();
-  const todayStr = istNow.toISOString().slice(0, 10).replace(/-/g, "");
-  const timeStrIST = istNow.toISOString().slice(11, 19);
-
-  const [eqMaster, feed] = await Promise.all([
-    getActiveEqMasterList(kv, todayStr),
-    fetchAllFeeds(),
-  ]);
-
-  const drawdownResult = await processDrawdown90Scan(
-    env,
-    kv,
-    eqMaster,
-    feed.items,
-    todayStr,
-    timeStrIST,
-    options.batchSize
-  );
-
-  const newsResult = options.drawdownOnly
-    ? { skipped: true, reason: "drawdownOnly mode" }
-    : await processCorporateAnnouncements(env, kv, eqMaster, feed, todayStr, timeStrIST, options);
-
-  return {
-    status: "executed",
-    dateIST: todayStr,
-    timeIST: timeStrIST,
-    eqMasterLoaded: eqMaster.loaded,
-    activeEqStocksCount: eqMaster.eqCount,
-    drawdown90Scan: drawdownResult,
-    corporateNewsScan: newsResult,
+    gate1FailedAboveMinus90: failedGate1Count,
+    gate2FailedBelowOrEqual50: failedGate2Count,
+    passedGate1And2Count: passedGate1And2.length,
+    newTelegramAlertsSent: alertsSent,
+    totalHitsToday: savedHits.length,
   };
 }
 
 export default {
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(runCombinedCycle(env, { seedOnly: false, bypassTimeGuard: false }));
+    ctx.waitUntil(runStrict3GateScan(env, null));
   },
 
   async fetch(request, env, ctx) {
@@ -1015,22 +629,22 @@ export default {
 
     if (!kv) {
       return Response.json(
-        { status: "error", reason: "Bind a KV namespace as NEWS_KV (or MARKET_KV) in Cloudflare Settings." },
+        { status: "error", reason: "Bind a KV namespace as NEWS_KV or MARKET_KV in Cloudflare Settings." },
         { status: 500 }
       );
     }
 
     if (url.pathname === "/hits") {
-      const hitsRaw = await kv.get(`drawdown90_hits_${todayStr}`);
+      const hitsRaw = await kv.get(`strict3gate_hits_${todayStr}`);
       const hits = hitsRaw ? JSON.parse(hitsRaw) : [];
-      const cursor = Number(await kv.get("drawdown90_cursor_idx")) || 0;
+      const cursor = Number(await kv.get("strict3gate_cursor_idx")) || 0;
 
       return Response.json({
         dateIST: todayStr,
-        minDrawdownThreshold: `${MIN_DRAWDOWN_PCT}%`,
-        minCurrentPrice: MIN_CURRENT_PRICE,
+        gate1Rule: `Drawdown <= ${MIN_DRAWDOWN_PCT}%`,
+        gate2Rule: `CMP > ₹${MIN_CURRENT_PRICE}`,
         currentCursorIndex: cursor,
-        totalDrawdownHitsToday: hits.length,
+        totalHitsToday: hits.length,
         hits,
       });
     }
@@ -1040,9 +654,8 @@ export default {
       if (!symbol) {
         return Response.json({ error: "Provide ?symbol=HUBTOWN" }, { status: 400 });
       }
-      const [eqMaster, feed, quote] = await Promise.all([
+      const [eqMaster, quote] = await Promise.all([
         getActiveEqMasterList(kv, todayStr),
-        fetchAllFeeds(),
         fetchStockDrawdown(symbol, 0),
       ]);
       const found = eqMaster.eqStocks.find((s) => s.symbol === symbol) || {
@@ -1050,77 +663,64 @@ export default {
         name: symbol,
         normName: normalizeCompanyName(symbol),
       };
-      const news = await checkStockMarketNews(found, feed.items);
+
+      const gate1Pass = Boolean(quote && quote.drawdownPct <= MIN_DRAWDOWN_PCT);
+      const gate2Pass = Boolean(gate1Pass && quote.currentPrice > MIN_CURRENT_PRICE);
+
+      let gate3News = { skipped: true, reason: "Did not pass Gate 1 & Gate 2" };
+      if (gate2Pass) {
+        const exchangeItems = await fetchExchangeFeeds();
+        gate3News = await checkStockMarketNews(found, exchangeItems);
+      }
 
       return Response.json({
         symbol,
         name: found.name,
         quote,
-        meetsCriteria: quote ? (quote.drawdownPct <= MIN_DRAWDOWN_PCT && quote.currentPrice > MIN_CURRENT_PRICE) : false,
-        newsStatus: news.overallStatus,
-        news,
+        gate1PassDrawdown90: gate1Pass,
+        gate2PassPriceAbove50: gate2Pass,
+        gate3News,
       });
     }
 
     if (url.pathname === "/reset") {
-      await kv.put("drawdown90_cursor_idx", "0");
-      return Response.json({ status: "ok", message: "Drawdown cursor reset to 0" });
-    }
-
-    if (url.pathname === "/history") {
-      const savedRaw = await kv.get(`seen_sent_${todayStr}`);
-      const entries = savedRaw ? JSON.parse(savedRaw) : [];
-      return Response.json({
-        dateIST: todayStr,
-        totalTrackedToday: entries.length,
-        sentFilings: entries,
-      });
+      await kv.put("strict3gate_cursor_idx", "0");
+      return Response.json({ status: "ok", message: "3-Gate cursor reset to 0" });
     }
 
     if (url.pathname === "/status") {
-      const [savedRaw, hitsRaw, cursorRaw] = await Promise.all([
-        kv.get(`seen_sent_${todayStr}`),
-        kv.get(`drawdown90_hits_${todayStr}`),
-        kv.get("drawdown90_cursor_idx"),
+      const [hitsRaw, cursorRaw] = await Promise.all([
+        kv.get(`strict3gate_hits_${todayStr}`),
+        kv.get("strict3gate_cursor_idx"),
       ]);
-      const seenCount = savedRaw ? JSON.parse(savedRaw).length : 0;
       const hitsCount = hitsRaw ? JSON.parse(hitsRaw).length : 0;
 
       return Response.json({
         status: "ok",
+        mode: "STRICT_3_GATE_ONLY",
         currentIST: istNow.toISOString().replace("T", " ").slice(0, 19),
-        minDrawdownThreshold: `${MIN_DRAWDOWN_PCT}%`,
-        minCurrentPrice: MIN_CURRENT_PRICE,
-        drawdownCursorIndex: Number(cursorRaw) || 0,
-        totalDrawdownHitsToday: hitsCount,
-        totalCorporateTrackedToday: seenCount,
+        gate1Rule: `Drawdown <= ${MIN_DRAWDOWN_PCT}%`,
+        gate2Rule: `CMP > ₹${MIN_CURRENT_PRICE}`,
+        gate3Rule: "Unblocked News (🟢 GOOD NEWS / 🔴 BAD NEWS / 🟡 MARKET NEWS / ⚪ NO NEWS)",
+        cursorIndex: Number(cursorRaw) || 0,
+        totalHitsToday: hitsCount,
         hasToken: Boolean(token),
         chatIdsConfigured: chatIds.length,
       });
     }
 
-    if (url.pathname === "/seed") {
-      const result = await runCombinedCycle(env, { seedOnly: true, bypassTimeGuard: true });
-      return Response.json(result);
-    }
-
     if (url.pathname === "/run") {
       const batchParam = url.searchParams.get("batch");
-      const drawdownOnly = url.searchParams.get("drawdownOnly") === "1";
-      const result = await runCombinedCycle(env, {
-        seedOnly: false,
-        bypassTimeGuard: true,
-        batchSize: batchParam ? Number(batchParam) : null,
-        drawdownOnly,
-      });
+      const result = await runStrict3GateScan(env, batchParam ? Number(batchParam) : null);
       return Response.json(result);
     }
 
     return new Response(
-      `Combined NSE -90%+ Drawdown (CMP > ₹${MIN_CURRENT_PRICE}) & BSE/NSE Corporate News Telegram Worker is active.\n` +
-        `Global Filter: Active NSE EQ Series Only + CMP > ₹${MIN_CURRENT_PRICE}\n` +
-        `Drawdown Scanner: <= ${MIN_DRAWDOWN_PCT}% from ATH (Reports 🟢 GOOD NEWS, 🔴 BAD NEWS, 🟡 MARKET NEWS, or ⚪ NO NEWS)\n` +
-        `Endpoints: /run | /hits | /check?symbol=HUBTOWN | /reset | /history | /status | /seed`,
+      `Strict 3-Gate NSE Scanner Active\n` +
+        `Gate 1: Drawdown <= ${MIN_DRAWDOWN_PCT}% from ATH\n` +
+        `Gate 2: CMP > ₹${MIN_CURRENT_PRICE}\n` +
+        `Gate 3: Check Market & Exchange News (🟢 GOOD NEWS | 🔴 BAD NEWS | 🟡 MARKET NEWS | ⚪ NO NEWS)\n` +
+        `Endpoints: /run | /hits | /check?symbol=HUBTOWN | /status | /reset`,
       { status: 200, headers: { "Content-Type": "text/plain" } }
     );
   },
