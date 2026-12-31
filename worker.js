@@ -6,7 +6,7 @@ const NSE_GNEWS_RSS_URL = new URL(
   "https://news.google.com"
 ).href;
 
-// Drawdown scanner configuration (-90% or lower from All-Time High, CMP > ₹50)
+// Drawdown scanner & global price threshold configuration
 const MIN_DRAWDOWN_PCT = -90.0;
 const MIN_CURRENT_PRICE = 50.0;
 const BATCH_SIZE = 20;
@@ -53,6 +53,8 @@ const BLOCKED_SCRIPS = [
   "DYNAMIC SERVICES",
   "544846",
   "534673",
+  "530907",
+  "545045",
 ];
 
 // Restricted / Surveillance / SME / Z-group suffixes to block if present in text
@@ -78,6 +80,7 @@ const BLOCKED_PHRASES = [
   "closure of trading window",
   "trading window",
   "newspaper publication",
+  "newspaper advertisement",
   "loss of share certificate",
   "duplicate share",
   "re-lodgement",
@@ -163,12 +166,17 @@ async function getActiveEqMasterList(kv, todayStr) {
   const cachedRaw = await kv.get(kvKey);
   if (cachedRaw) {
     const parsed = JSON.parse(cachedRaw);
+    const eqByNorm = new Map();
+    for (const s of parsed.eqStocks) {
+      eqByNorm.set(s.normName, s);
+    }
     return {
       loaded: true,
       fromCache: true,
       eqCount: parsed.eqStocks.length,
       nonEqCount: parsed.nonEq.length,
       eqStocks: parsed.eqStocks,
+      eqByNorm,
       eqSet: new Set(parsed.eqStocks.map((s) => s.normName)),
       nonEqSet: new Set(parsed.nonEq),
     };
@@ -219,12 +227,18 @@ async function getActiveEqMasterList(kv, todayStr) {
           kv.put(backupKey, payload),
         ]);
 
+        const eqByNorm = new Map();
+        for (const s of eqStocks) {
+          eqByNorm.set(s.normName, s);
+        }
+
         return {
           loaded: true,
           fromCache: false,
           eqCount: eqStocks.length,
           nonEqCount: nonEqList.length,
           eqStocks,
+          eqByNorm,
           eqSet: new Set(eqStocks.map((s) => s.normName)),
           nonEqSet: new Set(nonEqList),
         };
@@ -237,6 +251,10 @@ async function getActiveEqMasterList(kv, todayStr) {
   const backupRaw = await kv.get(backupKey);
   if (backupRaw) {
     const parsed = JSON.parse(backupRaw);
+    const eqByNorm = new Map();
+    for (const s of parsed.eqStocks) {
+      eqByNorm.set(s.normName, s);
+    }
     return {
       loaded: true,
       fromCache: true,
@@ -244,6 +262,7 @@ async function getActiveEqMasterList(kv, todayStr) {
       eqCount: parsed.eqStocks.length,
       nonEqCount: parsed.nonEq.length,
       eqStocks: parsed.eqStocks,
+      eqByNorm,
       eqSet: new Set(parsed.eqStocks.map((s) => s.normName)),
       nonEqSet: new Set(parsed.nonEq),
     };
@@ -255,6 +274,7 @@ async function getActiveEqMasterList(kv, todayStr) {
     eqCount: 0,
     nonEqCount: 0,
     eqStocks: [],
+    eqByNorm: new Map(),
     eqSet: new Set(),
     nonEqSet: new Set(),
   };
@@ -286,6 +306,17 @@ function extractLink(block) {
   return hrefMatch ? decodeXmlEntities(hrefMatch[1]) : "";
 }
 
+function matchActiveNseEqStock(title, eqMaster) {
+  if (!eqMaster || !eqMaster.loaded) return null;
+  const cleanCompanyPart = title.split(" - ")[0].split(" | ")[0];
+  const normCompany = normalizeCompanyName(cleanCompanyPart);
+  if (!normCompany) return null;
+  if (eqMaster.nonEqSet.has(normCompany) && !eqMaster.eqSet.has(normCompany)) {
+    return null;
+  }
+  return eqMaster.eqByNorm.get(normCompany) || null;
+}
+
 function isTradableEquity(title, description, source, eqMaster) {
   const upperTitle = title.toUpperCase();
   const upperCombined = `${title} ${description}`.toUpperCase();
@@ -308,21 +339,14 @@ function isTradableEquity(title, description, source, eqMaster) {
   }
 
   if (eqMaster && eqMaster.loaded) {
-    const cleanCompanyPart = title.split(" - ")[0].split(" | ")[0];
-    const normCompany = normalizeCompanyName(cleanCompanyPart);
-
-    if (normCompany) {
-      if (eqMaster.nonEqSet.has(normCompany) && !eqMaster.eqSet.has(normCompany)) {
-        return { valid: false, reason: "nse_non_eq_series_BE_BZ_SM" };
-      }
-
-      if ((source === "NSE" || source === "NSE-WEB") && !eqMaster.eqSet.has(normCompany)) {
-        return { valid: false, reason: "not_active_nse_EQ_series" };
-      }
+    const matchedEq = matchActiveNseEqStock(title, eqMaster);
+    if (!matchedEq) {
+      return { valid: false, reason: "not_active_nse_EQ_series" };
     }
+    return { valid: true, nseStock: matchedEq };
   }
 
-  return { valid: true };
+  return { valid: true, nseStock: null };
 }
 
 function classifyFiling(title, description, source = "BSE", eqMaster = null) {
@@ -418,7 +442,13 @@ function classifyFiling(title, description, source = "BSE", eqMaster = null) {
   }
 
   const badge = `${sentimentPrefix} | ${categoryLabel}`;
-  return { allowed: true, sentiment: sentimentPrefix, badge, matchedKeywords };
+  return {
+    allowed: true,
+    sentiment: sentimentPrefix,
+    badge,
+    matchedKeywords,
+    nseStock: equityCheck.nseStock,
+  };
 }
 
 // Unblocked sentiment classifier for -90% drawdown stock news (never drops news)
@@ -822,7 +852,7 @@ async function processDrawdown90Scan(env, kv, eqMaster, exchangeItems, todayStr,
   };
 }
 
-// 2. BSE/NSE Corporate Filings Stream (08:00 AM - 09:00 PM IST)
+// 2. BSE/NSE Corporate Filings Stream (strictly active NSE EQ & CMP > ₹50, 08:00 AM - 09:00 PM IST)
 async function processCorporateAnnouncements(env, kv, eqMaster, feed, todayStr, timeStrIST, { seedOnly = false, bypassTimeGuard = false } = {}) {
   const istNow = getIstDate();
   const istMinutes = istNow.getUTCHours() * 60 + istNow.getUTCMinutes();
@@ -844,14 +874,15 @@ async function processCorporateAnnouncements(env, kv, eqMaster, feed, todayStr, 
   let needsKvWrite = false;
   let alertsSent = 0;
   let filteredOut = 0;
+  let filteredBelow50 = 0;
 
-  const maxAlertsPerRun = Math.max(1, Math.floor(15 / Math.max(1, chatIds.length)));
+  const maxAlertsPerRun = Math.max(1, Math.floor(8 / Math.max(1, chatIds.length)));
 
   for (const item of [...feed.items].reverse()) {
     if (!item.guid || seenSentIds.has(item.guid)) continue;
 
     const check = classifyFiling(item.title, item.description, item.source, eqMaster);
-    if (!check.allowed) {
+    if (!check.allowed || !check.nseStock) {
       filteredOut++;
       continue;
     }
@@ -861,6 +892,7 @@ async function processCorporateAnnouncements(env, kv, eqMaster, feed, todayStr, 
       savedEntries.push({
         id: item.guid,
         source: item.source,
+        symbol: check.nseStock.symbol,
         badge: "SEEDED",
         title: item.title,
         link: item.link,
@@ -872,9 +904,27 @@ async function processCorporateAnnouncements(env, kv, eqMaster, feed, todayStr, 
 
     if (alertsSent >= maxAlertsPerRun) continue;
 
+    const quote = await fetchStockDrawdown(check.nseStock.symbol, alertsSent);
+    if (!quote || quote.currentPrice <= MIN_CURRENT_PRICE) {
+      filteredBelow50++;
+      seenSentIds.add(item.guid);
+      savedEntries.push({
+        id: item.guid,
+        source: item.source,
+        symbol: check.nseStock.symbol,
+        badge: "SKIPPED_PRICE_BELOW_50",
+        price: quote ? quote.currentPrice : null,
+        title: item.title,
+        timeIST: timeStrIST,
+      });
+      needsKvWrite = true;
+      continue;
+    }
+
     const msg =
       `<b>${check.badge} (${item.source})</b>\n` +
-      `🏢 <b>${escapeHtml(item.title)}</b>\n` +
+      `🏢 <b>${escapeHtml(item.title)}</b> (<code>${check.nseStock.symbol}</code>)\n` +
+      `💰 <b>CMP:</b> ₹${quote.currentPrice} | <b>ATH:</b> ₹${quote.allTimeHigh} (${quote.drawdownPct}%)\n` +
       (item.pubDate ? `🕒 ${escapeHtml(item.pubDate)}\n\n` : "\n") +
       (item.description ? `📝 ${escapeHtml(item.description.slice(0, 500))}\n\n` : "") +
       (item.link ? `📄 <a href="${item.link}">Open Official ${item.source} Filing</a>` : "");
@@ -885,6 +935,8 @@ async function processCorporateAnnouncements(env, kv, eqMaster, feed, todayStr, 
       savedEntries.push({
         id: item.guid,
         source: item.source,
+        symbol: check.nseStock.symbol,
+        price: quote.currentPrice,
         badge: check.badge,
         title: item.title,
         link: item.link,
@@ -902,9 +954,10 @@ async function processCorporateAnnouncements(env, kv, eqMaster, feed, todayStr, 
   return {
     activeSource: feed.activeSource,
     fetchedTotal: feed.items.length,
-    filteredOutNoise: filteredOut,
+    filteredOutNoiseOrNonEq: filteredOut,
+    filteredOutBelowPrice50: filteredBelow50,
     newCorporateAlertsSent: alertsSent,
-    totalCorporateSentToday: savedEntries.length,
+    totalCorporateTrackedToday: savedEntries.length,
   };
 }
 
@@ -1019,7 +1072,7 @@ export default {
       const entries = savedRaw ? JSON.parse(savedRaw) : [];
       return Response.json({
         dateIST: todayStr,
-        totalSentToday: entries.length,
+        totalTrackedToday: entries.length,
         sentFilings: entries,
       });
     }
@@ -1040,7 +1093,7 @@ export default {
         minCurrentPrice: MIN_CURRENT_PRICE,
         drawdownCursorIndex: Number(cursorRaw) || 0,
         totalDrawdownHitsToday: hitsCount,
-        totalCorporateNewsSentToday: seenCount,
+        totalCorporateTrackedToday: seenCount,
         hasToken: Boolean(token),
         chatIdsConfigured: chatIds.length,
       });
@@ -1065,7 +1118,8 @@ export default {
 
     return new Response(
       `Combined NSE -90%+ Drawdown (CMP > ₹${MIN_CURRENT_PRICE}) & BSE/NSE Corporate News Telegram Worker is active.\n` +
-        `Drawdown Filter: <= ${MIN_DRAWDOWN_PCT}% from ATH & CMP > ₹${MIN_CURRENT_PRICE} (Reports 🟢 GOOD NEWS, 🔴 BAD NEWS, 🟡 MARKET NEWS, or ⚪ NO NEWS)\n` +
+        `Global Filter: Active NSE EQ Series Only + CMP > ₹${MIN_CURRENT_PRICE}\n` +
+        `Drawdown Scanner: <= ${MIN_DRAWDOWN_PCT}% from ATH (Reports 🟢 GOOD NEWS, 🔴 BAD NEWS, 🟡 MARKET NEWS, or ⚪ NO NEWS)\n` +
         `Endpoints: /run | /hits | /check?symbol=HUBTOWN | /reset | /history | /status | /seed`,
       { status: 200, headers: { "Content-Type": "text/plain" } }
     );
