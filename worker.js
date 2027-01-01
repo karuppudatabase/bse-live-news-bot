@@ -6,7 +6,7 @@ const NSE_RSS_URL = new URL("/content/RSS/Online_announcements.xml", "https://ns
 const MIN_DRAWDOWN_PCT = -90.0; // Gate 1: Drawdown <= -90.0% from All-Time High
 const MIN_CURRENT_PRICE = 20.0; // Gate 2: Current price strictly above ₹20 (CMP > ₹20)
 
-// Batch 30: Strict sequential order (Batch 1/83 -> Batch 2/83 -> ... -> Batch 83/83 -> auto-reset KV & start Cycle N+1 at 1/83)
+// Batch 30: Strict sequential order (Batch 1/83 -> Batch 2/83 -> ... -> Batch 83/83 -> Overall Match Summary -> Auto-Reset KV)
 const BATCH_SIZE = 30;
 const MAX_MATCHES_PER_RUN = 30;
 const DEFAULT_ORIGIN = "https://bse-live-news-bot.karuppasamyvadivelsvbt1234.workers.dev";
@@ -504,7 +504,12 @@ async function sendTelegramDigestChunks(token, chatIds, headerText, blocks, foot
     }
   }
   if (footerText) {
-    currentMsg += `\n\n${footerText}`;
+    if (currentMsg.length + footerText.length + 4 > 3950) {
+      messages.push(currentMsg);
+      currentMsg = footerText;
+    } else {
+      currentMsg += `\n\n${footerText}`;
+    }
   }
   if (currentMsg) messages.push(currentMsg);
 
@@ -528,7 +533,44 @@ async function sendTelegramDigestChunks(token, chatIds, headerText, blocks, foot
   return sentCount;
 }
 
-// Strict Sequential Cycle: Batch 1/83 -> Batch 2/83 -> ... -> Batch 83/83 -> Auto-Reset KV & start Cycle N+1 at Batch 1/83
+// Sends overall matched stocks summary to Telegram right after Batch 83/83 finishes
+async function sendOverallCycleMatchesToTelegram(token, chatIds, cycleNum, totalBatches, totalStocks, allCycleHits, timeStrIST, nextCycle) {
+  if (!token || chatIds.length === 0) return 0;
+
+  // Deduplicate by symbol just in case and sort by deepest drawdown first
+  const uniqueMap = new Map();
+  for (const h of allCycleHits) {
+    uniqueMap.set(h.symbol, h);
+  }
+  const sortedHits = Array.from(uniqueMap.values()).sort((a, b) => a.drawdownPct - b.drawdownPct);
+
+  const summaryHeader =
+    `🏁 <b>CYCLE #${cycleNum} COMPLETE (${totalBatches}/${totalBatches} Batches | ${totalStocks} Stocks Scanned)</b>\n` +
+    `📋 <b>OVERALL MATCHED STOCKS IN THIS CYCLE: ${sortedHits.length}</b> (${timeStrIST} IST)\n` +
+    `Rule: Drawdown &lt;= -90% | CMP &gt; ₹20`;
+
+  const summaryBlocks =
+    sortedHits.length > 0
+      ? sortedHits.map((h, idx) => {
+          const newsBadge =
+            h.headlines && h.headlines.length > 0
+              ? `${h.headlines[0].sentiment} (${h.headlines[0].source})`
+              : "⚪ NO NEWS";
+          return (
+            `<b>${idx + 1}. ${h.name}</b> (<code>${h.symbol}</code>) — <b>${h.drawdownPct}%</b> [Batch ${h.batchNumber}]\n` +
+            `💰 CMP: <b>₹${h.currentPrice}</b> | ATH: ₹${h.allTimeHigh} | 🏦 MCap: ${h.currentMarketCapFormatted} [<b>${h.currentCapCategory}</b>] | ${newsBadge}`
+          );
+        })
+      : ["⚪ No stocks matched Drawdown &lt;= -90% and CMP &gt; ₹20 in this cycle."];
+
+  const summaryFooter =
+    `🔄 <b>KV AUTO-RESET COMPLETE!</b>\n` +
+    `Starting fresh <b>Cycle #${nextCycle} — Batch 1/${totalBatches}</b> (Stocks 0–${BATCH_SIZE - 1}) on next run.`;
+
+  return await sendTelegramDigestChunks(token, chatIds, summaryHeader, summaryBlocks, summaryFooter);
+}
+
+// Strict Sequential Cycle: Batch 1/83 -> Batch 2/83 -> ... -> Batch 83/83 -> Overall Match Summary -> Auto-Reset KV
 async function runStrictOrderNoBlockScan(env, baseOrigin = DEFAULT_ORIGIN) {
   const kv = getKv(env);
   const istNow = getIstDate();
@@ -595,11 +637,11 @@ async function runStrictOrderNoBlockScan(env, baseOrigin = DEFAULT_ORIGIN) {
   const existingHits = hitsRaw ? JSON.parse(hitsRaw) : [];
   const newHits = [];
   let newAlertsSent = 0;
+  const { token, chatIds } = getTelegramConfig(env);
 
-  // Step 2: Gather Market Cap & 48h News for matched stocks
+  // Step 2: Gather Market Cap & 48h News for matched stocks in current batch
   if (passedGate1And2.length > 0) {
     const exchangeItems = await fetchExchangeFeeds();
-    const { token, chatIds } = getTelegramConfig(env);
 
     const targets = passedGate1And2.slice(0, MAX_MATCHES_PER_RUN);
     const [mcapList, newsReports] = await Promise.all([
@@ -670,16 +712,27 @@ async function runStrictOrderNoBlockScan(env, baseOrigin = DEFAULT_ORIGIN) {
       const header =
         `🚨 <b>CYCLE #${currentCycle} | NSE BATCH ${currentBatchNum}/${totalBatches} COMPLETE (${telegramBlocks.length} Matched | ${timeStrIST} IST)</b>\n` +
         `Scanned Stocks: ${startIdx}–${endIdx - 1} | Rule: Drawdown &lt;= -90% | CMP &gt; ₹20`;
-      const footer = isCycleEnd
-        ? `🔄 <b>CYCLE #${currentCycle} COMPLETE (${totalBatches}/${totalBatches})!</b> KV Auto-Reset Done — Starting <b>Cycle #${nextCycle} Batch 1/${totalBatches}</b> (0–${BATCH_SIZE - 1}) next.`
-        : `✅ <b>Batch ${currentBatchNum}/${totalBatches} Complete</b> — Next: <b>Batch ${nextBatchNum}/${totalBatches}</b> (${nextCursor}–${Math.min(nextCursor + BATCH_SIZE - 1, totalStocks - 1)})`;
+      const footer = `✅ <b>Batch ${currentBatchNum}/${totalBatches} Complete</b> — Next: <b>Batch ${nextBatchNum}/${totalBatches}</b> (${nextCursor}–${Math.min(nextCursor + BATCH_SIZE - 1, totalStocks - 1)})`;
       await sendTelegramDigestChunks(token, chatIds, header, telegramBlocks, footer);
       newAlertsSent = telegramBlocks.length;
     }
   }
 
-  // Step 3: Save global KV state; if Batch 83/83 completed, auto-reset hits & cursor for fresh Cycle N+1
+  // Step 3: When Batch 83/83 finishes, send overall matched stocks of the completed cycle to Telegram, then auto-reset KV
+  let overallSummarySent = false;
   if (isCycleEnd) {
+    await sendOverallCycleMatchesToTelegram(
+      token,
+      chatIds,
+      currentCycle,
+      totalBatches,
+      totalStocks,
+      existingHits,
+      timeStrIST,
+      nextCycle
+    );
+    overallSummarySent = true;
+
     await Promise.all([
       setStateValue(cursorKey, "0", 172800, kv, baseOrigin, true),
       setStateValue(cycleKey, String(nextCycle), 172800, kv, baseOrigin, true),
@@ -689,18 +742,19 @@ async function runStrictOrderNoBlockScan(env, baseOrigin = DEFAULT_ORIGIN) {
     await Promise.all([
       setStateValue(cursorKey, String(nextCursor), 172800, kv, baseOrigin, true),
       setStateValue(cycleKey, String(currentCycle), 172800, kv, baseOrigin, true),
-      setStateValue(hitsKey, JSON.stringify(existingHits.slice(-250)), 172800, kv, baseOrigin, true),
+      setStateValue(hitsKey, JSON.stringify(existingHits.slice(-300)), 172800, kv, baseOrigin, true),
     ]);
   }
 
   return {
     status: "executed",
-    mode: "STRICT_SEQUENTIAL_KV_CYCLE_V9",
+    mode: "STRICT_SEQUENTIAL_KV_CYCLE_V10",
     dateIST: todayStr,
     timeIST: timeStrIST,
     cycleNumber: currentCycle,
     completedBatch: `${currentBatchNum} of ${totalBatches}`,
     cycleCompletedAndAutoReset: isCycleEnd,
+    overallMatchesSummarySentToTelegram: overallSummarySent,
     nextCycleNumber: nextCycle,
     nextBatch: `${nextBatchNum} of ${totalBatches}`,
     activeEqStocksCount: totalStocks,
@@ -761,7 +815,7 @@ export default {
         return Response.json({
           dateIST: todayStr,
           currentCycle: cycleRaw ? parseInt(cycleRaw, 10) : 1,
-          rule: "Strict Sequential KV Cycle (1/83 -> 83/83 -> Auto-Reset) | Drawdown <= -90% | CMP > ₹20",
+          rule: "Strict Sequential KV Cycle (1/83 -> 83/83 -> Overall Match Summary -> Auto-Reset) | Drawdown <= -90% | CMP > ₹20",
           totalHitsInCurrentCycle: hits.length,
           hits,
         });
@@ -822,7 +876,7 @@ export default {
         const hitsCount = hitsRaw ? JSON.parse(hitsRaw).length : 0;
         return Response.json({
           status: "ok",
-          mode: "STRICT_SEQUENTIAL_KV_CYCLE_V9",
+          mode: "STRICT_SEQUENTIAL_KV_CYCLE_V10",
           currentIST: istNow.toISOString().replace("T", " ").slice(0, 19),
           currentCycle: cycle,
           batchSizePerMinute: BATCH_SIZE,
@@ -836,7 +890,7 @@ export default {
       }
 
       return new Response(
-        `NSE Strict Sequential KV Cycle Scanner V9 Active (Cycle 1/83 -> 83/83 -> Auto-Reset KV -> Cycle 2 1/83).\nEndpoints: /run | /reset | /hits | /check?symbol=SAMMAANCAP | /status`,
+        `NSE Strict Sequential KV Cycle Scanner V10 Active (Cycle 1/83 -> 83/83 -> Overall Match Summary -> Auto-Reset KV -> Cycle 2 1/83).\nEndpoints: /run | /reset | /hits | /check?symbol=SAMMAANCAP | /status`,
         { status: 200, headers: { "Content-Type": "text/plain" } }
       );
     } catch (err) {
