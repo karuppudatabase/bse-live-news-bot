@@ -33,16 +33,15 @@ function isDuplicateAllowedWindowIst(istNow) {
   return mins >= 555 && mins <= 925;
 }
 
-// 4:00 PM IST (960 mins) to 9:00 AM IST next day (540 mins): Duplicate stocks NOT ALLOWED
+// Remaining Time (before 9:15 AM IST and after 3:25 PM IST): Duplicate stocks BLOCKED
 function isDuplicateBlockedWindowIst(istNow) {
-  const mins = getIstMinutes(istNow);
-  return mins >= 960 || mins <= 540;
+  return !isDuplicateAllowedWindowIst(istNow);
 }
 
-// Trading Day Key (resets at 9:15 AM IST so 4:00 PM -> 9:00 AM next morning stays in the same duplicate-block session)
+// Trading Day Key (resets every day at 9:00 AM IST = 540 mins)
 function getSessionResetDateStr(istNow) {
   const mins = getIstMinutes(istNow);
-  const shifted = mins < 555 ? new Date(istNow.getTime() - 24 * 60 * 60 * 1000) : istNow;
+  const shifted = mins < 540 ? new Date(istNow.getTime() - 24 * 60 * 60 * 1000) : istNow;
   return shifted.toISOString().slice(0, 10).replace(/-/g, "");
 }
 
@@ -662,10 +661,10 @@ async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN
 
   // 1 KV Read for entire state
   let state = await loadCycleState(kv, baseOrigin, sessionDateStr);
-  let autoResetTriggeredAt915 = false;
+  let autoResetTriggeredAt9Am = false;
 
-  // Automatic Daily Reset at 9:15 AM IST (555 mins) — resets KV right before scanning Batch 1/83
-  if (!forceManualRun && istMins >= 555 && state.lastDailyResetDate !== todayStr) {
+  // Automatic Daily Reset every day at 9:00 AM IST (540 mins) — keeps previous cycle/batch intact until 9:00 AM reset
+  if (!forceManualRun && istMins >= 540 && state.lastDailyResetDate !== todayStr) {
     state = {
       cursor: 0,
       cycle: 1,
@@ -674,14 +673,14 @@ async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN
       sessionDate: todayStr,
       lastDailyResetDate: todayStr,
     };
-    autoResetTriggeredAt915 = true;
+    autoResetTriggeredAt9Am = true;
   }
 
   // Rule:
   // - 9:15 AM to 3:25 PM IST: Duplicate stocks ALLOWED
-  // - 4:00 PM to 9:00 AM IST (and remaining time): Duplicate stocks NOT ALLOWED
+  // - Remaining time (before 9:15 AM & after 3:25 PM IST): Duplicate stocks BLOCKED
   const duplicatesAllowedNow = isDuplicateAllowedWindowIst(istNow);
-  const duplicatesBlockedNow = isDuplicateBlockedWindowIst(istNow) || !duplicatesAllowedNow;
+  const duplicatesBlockedNow = isDuplicateBlockedWindowIst(istNow);
   const alertedSet = new Set(state.alertedSessionSymbols || []);
 
   const stocks = await getNseEqMasterList(kv, todayStr, baseOrigin);
@@ -725,7 +724,7 @@ async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN
       continue;
     }
 
-    // From 4:00 PM to 9:00 AM IST (and outside 9:15 AM–3:25 PM), block duplicate stocks
+    // Outside 9:15 AM – 3:25 PM IST, block duplicate stocks entry
     if (duplicatesBlockedNow && alertedSet.has(batch[i].symbol)) {
       duplicateSkippedCount++;
       continue;
@@ -810,8 +809,8 @@ async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN
     if (telegramBlocks.length > 0 && token && chatIds.length > 0) {
       const dupModeLabel = duplicatesAllowedNow
         ? "Duplicates ALLOWED (9:15 AM–3:25 PM)"
-        : "Duplicates BLOCKED (4:00 PM–9:00 AM Window)";
-      const resetNote = autoResetTriggeredAt915 ? " | 🔄 Auto-Reset at 9:15 AM" : "";
+        : "Duplicates BLOCKED (Outside 9:15 AM–3:25 PM)";
+      const resetNote = autoResetTriggeredAt9Am ? " | 🔄 Auto-Reset at 9:00 AM" : "";
       const header =
         `🚨 <b>CYCLE #${currentCycle} | NSE BATCH ${currentBatchNum}/${totalBatches} COMPLETE (${telegramBlocks.length} Matched | ${timeStrIST} IST)</b>\n` +
         `Scanned Stocks: ${startIdx}–${endIdx - 1} | ${dupModeLabel}${resetNote}`;
@@ -871,10 +870,10 @@ async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN
     mode: "STRICT_SEQUENTIAL_SINGLE_KV_V14",
     dateIST: todayStr,
     timeIST: timeStrIST,
-    autoResetTriggeredAt915: autoResetTriggeredAt915,
+    autoResetTriggeredAt9Am: autoResetTriggeredAt9Am,
     duplicateMode: duplicatesAllowedNow
       ? "ALLOWED (9:15 AM - 3:25 PM IST)"
-      : "BLOCKED (4:00 PM - 9:00 AM IST & Remaining Time)",
+      : "BLOCKED (Remaining Time — Outside 9:15 AM - 3:25 PM IST)",
     duplicateStocksSkippedNow: duplicateSkippedCount,
     totalUniqueSymbolsAlertedInSession: updatedAlertedList.length,
     cycleNumber: currentCycle,
@@ -950,7 +949,7 @@ export default {
           currentCycle: state.cycle,
           duplicateModeNow: isDuplicateAllowedWindowIst(istNow)
             ? "ALLOWED (9:15 AM - 3:25 PM IST)"
-            : "BLOCKED (4:00 PM - 9:00 AM IST & Remaining Time)",
+            : "BLOCKED (Remaining Time — Outside 9:15 AM - 3:25 PM IST)",
           totalUniqueAlertedInSession: state.alertedSessionSymbols.length,
           totalHitsInCurrentCycle: state.hits.length,
           hits: state.hits,
@@ -1007,9 +1006,9 @@ export default {
           status: "ok",
           mode: "STRICT_SEQUENTIAL_SINGLE_KV_V14",
           currentIST: istNow.toISOString().replace("T", " ").slice(0, 19),
-          dailyAutoResetTimeIST: "09:15 AM IST (Automatic on first run >= 9:15 AM)",
+          dailyAutoResetTimeIST: "09:00 AM IST (Automatic every day at >= 9:00 AM IST)",
           duplicateAllowedWindowIST: "09:15 AM to 03:25 PM IST",
-          duplicateBlockedWindowIST: "04:00 PM to 09:00 AM IST (and outside 9:15 AM–3:25 PM)",
+          duplicateBlockedWindowIST: "Remaining Time (Before 9:15 AM & After 3:25 PM IST)",
           duplicatesAllowedNow: isDuplicateAllowedWindowIst(istNow),
           lastDailyResetDate: state.lastDailyResetDate || "Not yet today",
           totalUniqueAlertedInSession: state.alertedSessionSymbols.length,
@@ -1024,7 +1023,7 @@ export default {
       }
 
       return new Response(
-        `NSE Strict Sequential Single-KV Scanner V14 Active (Auto-Reset at 9:15 AM IST | Duplicates Allowed 9:15 AM–3:25 PM IST | Duplicates Blocked 4:00 PM–9:00 AM IST).
+        `NSE Strict Sequential Single-KV Scanner V14 Active (Auto-Reset at 9:00 AM IST | Duplicates Allowed 9:15 AM–3:25 PM IST | Duplicates Blocked Remaining Time).
 Endpoints: /run | /reset | /hits | /check?symbol=SAMMAANCAP | /status`,
         { status: 200, headers: { "Content-Type": "text/plain" } }
       );
