@@ -10,7 +10,7 @@ const MIN_CURRENT_PRICE = 20.0; // Gate 2: Current price strictly above ₹20 (C
 const BATCH_SIZE = 30;
 const MAX_MATCHES_PER_RUN = 30;
 const DEFAULT_ORIGIN = "https://bse-live-news-bot.karuppasamyvadivelsvbt1234.workers.dev";
-const STATE_KEY = "nse_strict_cycle_state_v12";
+const STATE_KEY = "nse_strict_cycle_state_v14";
 
 const MEM_STORE = new Map();
 
@@ -27,17 +27,23 @@ function getIstMinutes(istNow) {
   return istNow.getUTCHours() * 60 + istNow.getUTCMinutes();
 }
 
-// 5:30 AM IST (330 mins) to 9:15 AM IST (555 mins): Auto-Reset Window
-function isAutoResetWindowIst(istNow) {
-  const mins = getIstMinutes(istNow);
-  return mins >= 330 && mins < 555;
-}
-
 // 9:15 AM IST (555 mins) to 3:25 PM IST (925 mins): Duplicate stocks ALLOWED
-// Remaining time (3:25 PM IST onwards): Duplicate stocks NOT ALLOWED
 function isDuplicateAllowedWindowIst(istNow) {
   const mins = getIstMinutes(istNow);
   return mins >= 555 && mins <= 925;
+}
+
+// 4:00 PM IST (960 mins) to 9:00 AM IST next day (540 mins): Duplicate stocks NOT ALLOWED
+function isDuplicateBlockedWindowIst(istNow) {
+  const mins = getIstMinutes(istNow);
+  return mins >= 960 || mins <= 540;
+}
+
+// Trading Day Key (resets at 9:15 AM IST so 4:00 PM -> 9:00 AM next morning stays in the same duplicate-block session)
+function getSessionResetDateStr(istNow) {
+  const mins = getIstMinutes(istNow);
+  const shifted = mins < 555 ? new Date(istNow.getTime() - 24 * 60 * 60 * 1000) : istNow;
+  return shifted.toISOString().slice(0, 10).replace(/-/g, "");
 }
 
 // Single-key state reader (KV-first with Memory/Cache fallback)
@@ -380,6 +386,7 @@ function classifySentimentUnblocked(title, description = "") {
     "pledge", "invocation", "disposal", "sold", "sale of shares", "asm", "gsm",
     "surveillance", "lower circuit", "52-week low", "52 week low", "all-time low",
     "shutdown", "strike", "termination", "cancellation", "show cause", "suspension",
+    "order passed", "tax demand", "gst", "adjudicating authority", "reversal of itc", "demand of rs",
   ];
   const goodWords = [
     "profit", "net profit", "surge", "surges", "jump", "jumps", "rally", "rallies",
@@ -588,7 +595,7 @@ async function sendOverallCycleMatchesToTelegram(token, chatIds, cycleNum, total
 }
 
 // Single-Key State Storage (1 KV read + 1 KV write per run)
-async function loadCycleState(kv, baseOrigin, todayStr) {
+async function loadCycleState(kv, baseOrigin, sessionDateStr) {
   const raw = await getStateValue(STATE_KEY, kv, baseOrigin, true);
   if (raw) {
     try {
@@ -597,16 +604,26 @@ async function loadCycleState(kv, baseOrigin, todayStr) {
         cursor: Number(parsed.cursor) || 0,
         cycle: Number(parsed.cycle) >= 1 ? Number(parsed.cycle) : 1,
         hits: Array.isArray(parsed.hits) ? parsed.hits : [],
-        alertedToday: Array.isArray(parsed.alertedToday) && parsed.alertedDate === todayStr ? parsed.alertedToday : [],
-        alertedDate: parsed.alertedDate || todayStr,
+        alertedSessionSymbols:
+          Array.isArray(parsed.alertedSessionSymbols) && parsed.sessionDate === sessionDateStr
+            ? parsed.alertedSessionSymbols
+            : [],
+        sessionDate: parsed.sessionDate || sessionDateStr,
         lastDailyResetDate: parsed.lastDailyResetDate || "",
       };
     } catch (e) {}
   }
-  return { cursor: 0, cycle: 1, hits: [], alertedToday: [], alertedDate: todayStr, lastDailyResetDate: "" };
+  return {
+    cursor: 0,
+    cycle: 1,
+    hits: [],
+    alertedSessionSymbols: [],
+    sessionDate: sessionDateStr,
+    lastDailyResetDate: "",
+  };
 }
 
-async function saveCycleState(stateObj, kv, baseOrigin, todayStr) {
+async function saveCycleState(stateObj, kv, baseOrigin, sessionDateStr) {
   const compactHits = stateObj.hits.slice(-200).map((h) => ({
     cycle: h.cycle,
     hitNumber: h.hitNumber,
@@ -627,8 +644,8 @@ async function saveCycleState(stateObj, kv, baseOrigin, todayStr) {
     cursor: stateObj.cursor,
     cycle: stateObj.cycle,
     hits: compactHits,
-    alertedToday: Array.from(new Set(stateObj.alertedToday || [])).slice(-500),
-    alertedDate: todayStr,
+    alertedSessionSymbols: Array.from(new Set(stateObj.alertedSessionSymbols || [])).slice(-500),
+    sessionDate: sessionDateStr,
     lastDailyResetDate: stateObj.lastDailyResetDate || "",
   });
 
@@ -640,49 +657,32 @@ async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN
   const istNow = getIstDate();
   const todayStr = istNow.toISOString().slice(0, 10).replace(/-/g, "");
   const timeStrIST = istNow.toISOString().slice(11, 19);
+  const istMins = getIstMinutes(istNow);
+  const sessionDateStr = getSessionResetDateStr(istNow);
 
   // 1 KV Read for entire state
-  const state = await loadCycleState(kv, baseOrigin, todayStr);
+  let state = await loadCycleState(kv, baseOrigin, sessionDateStr);
+  let autoResetTriggeredAt915 = false;
 
-  // Rule 1: Auto-reset between 5:30 AM IST and 9:15 AM IST (once per day)
-  if (!forceManualRun && isAutoResetWindowIst(istNow)) {
-    if (state.lastDailyResetDate !== todayStr) {
-      const kvSaved = await saveCycleState(
-        {
-          cursor: 0,
-          cycle: 1,
-          hits: [],
-          alertedToday: [],
-          alertedDate: todayStr,
-          lastDailyResetDate: todayStr,
-        },
-        kv,
-        baseOrigin,
-        todayStr
-      );
-      return {
-        status: "auto_reset_executed",
-        mode: "DAILY_MORNING_AUTO_RESET_530AM_TO_915AM",
-        dateIST: todayStr,
-        timeIST: timeStrIST,
-        kvWriteSucceeded: kvSaved,
-        nextBatch: "1 of 83",
-        message: "Daily KV auto-reset completed during 5:30 AM – 9:15 AM IST window.",
-      };
-    }
-    return {
-      status: "skipped_already_reset_today",
-      mode: "DAILY_MORNING_AUTO_RESET_530AM_TO_915AM",
-      dateIST: todayStr,
-      timeIST: timeStrIST,
-      nextBatch: "1 of 83",
-      message: "Already auto-reset today; waiting for 9:15 AM IST scan start.",
+  // Automatic Daily Reset at 9:15 AM IST (555 mins) — resets KV right before scanning Batch 1/83
+  if (!forceManualRun && istMins >= 555 && state.lastDailyResetDate !== todayStr) {
+    state = {
+      cursor: 0,
+      cycle: 1,
+      hits: [],
+      alertedSessionSymbols: [],
+      sessionDate: todayStr,
+      lastDailyResetDate: todayStr,
     };
+    autoResetTriggeredAt915 = true;
   }
 
-  // Rule 2: Duplicate stocks allowed 9:15 AM – 3:25 PM IST; blocked remaining time
+  // Rule:
+  // - 9:15 AM to 3:25 PM IST: Duplicate stocks ALLOWED
+  // - 4:00 PM to 9:00 AM IST (and remaining time): Duplicate stocks NOT ALLOWED
   const duplicatesAllowedNow = isDuplicateAllowedWindowIst(istNow);
-  const alertedSet = new Set(state.alertedToday || []);
+  const duplicatesBlockedNow = isDuplicateBlockedWindowIst(istNow) || !duplicatesAllowedNow;
+  const alertedSet = new Set(state.alertedSessionSymbols || []);
 
   const stocks = await getNseEqMasterList(kv, todayStr, baseOrigin);
   const totalStocks = stocks.length;
@@ -725,8 +725,8 @@ async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN
       continue;
     }
 
-    // Outside 9:15 AM – 3:25 PM IST, block stocks already alerted earlier today
-    if (!duplicatesAllowedNow && alertedSet.has(batch[i].symbol)) {
+    // From 4:00 PM to 9:00 AM IST (and outside 9:15 AM–3:25 PM), block duplicate stocks
+    if (duplicatesBlockedNow && alertedSet.has(batch[i].symbol)) {
       duplicateSkippedCount++;
       continue;
     }
@@ -808,10 +808,13 @@ async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN
     }
 
     if (telegramBlocks.length > 0 && token && chatIds.length > 0) {
-      const dupModeLabel = duplicatesAllowedNow ? "Duplicates ALLOWED (9:15 AM–3:25 PM)" : "Duplicates BLOCKED (Unique Only)";
+      const dupModeLabel = duplicatesAllowedNow
+        ? "Duplicates ALLOWED (9:15 AM–3:25 PM)"
+        : "Duplicates BLOCKED (4:00 PM–9:00 AM Window)";
+      const resetNote = autoResetTriggeredAt915 ? " | 🔄 Auto-Reset at 9:15 AM" : "";
       const header =
         `🚨 <b>CYCLE #${currentCycle} | NSE BATCH ${currentBatchNum}/${totalBatches} COMPLETE (${telegramBlocks.length} Matched | ${timeStrIST} IST)</b>\n` +
-        `Scanned Stocks: ${startIdx}–${endIdx - 1} | ${dupModeLabel}`;
+        `Scanned Stocks: ${startIdx}–${endIdx - 1} | ${dupModeLabel}${resetNote}`;
       const footer = `✅ <b>Batch ${currentBatchNum}/${totalBatches} Complete</b> — Next: <b>Batch ${nextBatchNum}/${totalBatches}</b> (${nextCursor}–${Math.min(nextCursor + BATCH_SIZE - 1, totalStocks - 1)})`;
       await sendTelegramDigestChunks(token, chatIds, header, telegramBlocks, footer);
       newAlertsSent = telegramBlocks.length;
@@ -839,13 +842,13 @@ async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN
         cursor: 0,
         cycle: nextCycle,
         hits: [],
-        alertedToday: updatedAlertedList,
-        alertedDate: todayStr,
-        lastDailyResetDate: state.lastDailyResetDate,
+        alertedSessionSymbols: updatedAlertedList,
+        sessionDate: sessionDateStr,
+        lastDailyResetDate: state.lastDailyResetDate || todayStr,
       },
       kv,
       baseOrigin,
-      todayStr
+      sessionDateStr
     );
   } else {
     kvSaved = await saveCycleState(
@@ -853,24 +856,27 @@ async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN
         cursor: nextCursor,
         cycle: currentCycle,
         hits: existingHits,
-        alertedToday: updatedAlertedList,
-        alertedDate: todayStr,
-        lastDailyResetDate: state.lastDailyResetDate,
+        alertedSessionSymbols: updatedAlertedList,
+        sessionDate: sessionDateStr,
+        lastDailyResetDate: state.lastDailyResetDate || todayStr,
       },
       kv,
       baseOrigin,
-      todayStr
+      sessionDateStr
     );
   }
 
   return {
     status: "executed",
-    mode: "STRICT_SEQUENTIAL_SINGLE_KV_V12",
+    mode: "STRICT_SEQUENTIAL_SINGLE_KV_V14",
     dateIST: todayStr,
     timeIST: timeStrIST,
-    duplicateMode: duplicatesAllowedNow ? "ALLOWED (9:15 AM - 3:25 PM IST)" : "BLOCKED (Outside 9:15 AM - 3:25 PM IST)",
+    autoResetTriggeredAt915: autoResetTriggeredAt915,
+    duplicateMode: duplicatesAllowedNow
+      ? "ALLOWED (9:15 AM - 3:25 PM IST)"
+      : "BLOCKED (4:00 PM - 9:00 AM IST & Remaining Time)",
     duplicateStocksSkippedNow: duplicateSkippedCount,
-    totalUniqueSymbolsAlertedToday: updatedAlertedList.length,
+    totalUniqueSymbolsAlertedInSession: updatedAlertedList.length,
     cycleNumber: currentCycle,
     completedBatch: `${currentBatchNum} of ${totalBatches}`,
     cycleCompletedAndAutoReset: isCycleEnd,
@@ -907,6 +913,7 @@ export default {
       const kv = getKv(env);
       const istNow = getIstDate();
       const todayStr = istNow.toISOString().slice(0, 10).replace(/-/g, "");
+      const sessionDateStr = getSessionResetDateStr(istNow);
 
       if (url.pathname === "/run") {
         const res = await runStrictOrderConditionalDupScan(env, baseOrigin, true);
@@ -919,13 +926,13 @@ export default {
             cursor: 0,
             cycle: 1,
             hits: [],
-            alertedToday: [],
-            alertedDate: todayStr,
+            alertedSessionSymbols: [],
+            sessionDate: sessionDateStr,
             lastDailyResetDate: todayStr,
           },
           kv,
           baseOrigin,
-          todayStr
+          sessionDateStr
         );
         return Response.json({
           status: "reset_complete",
@@ -937,14 +944,14 @@ export default {
       }
 
       if (url.pathname === "/hits") {
-        const state = await loadCycleState(kv, baseOrigin, todayStr);
+        const state = await loadCycleState(kv, baseOrigin, sessionDateStr);
         return Response.json({
           dateIST: todayStr,
           currentCycle: state.cycle,
           duplicateModeNow: isDuplicateAllowedWindowIst(istNow)
             ? "ALLOWED (9:15 AM - 3:25 PM IST)"
-            : "BLOCKED (Remaining Time)",
-          totalUniqueAlertedToday: state.alertedToday.length,
+            : "BLOCKED (4:00 PM - 9:00 AM IST & Remaining Time)",
+          totalUniqueAlertedInSession: state.alertedSessionSymbols.length,
           totalHitsInCurrentCycle: state.hits.length,
           hits: state.hits,
         });
@@ -994,18 +1001,18 @@ export default {
       }
 
       if (url.pathname === "/status") {
-        const state = await loadCycleState(kv, baseOrigin, todayStr);
+        const state = await loadCycleState(kv, baseOrigin, sessionDateStr);
         const nextBatchNum = Math.floor(state.cursor / BATCH_SIZE) + 1;
         return Response.json({
           status: "ok",
-          mode: "STRICT_SEQUENTIAL_SINGLE_KV_V12",
+          mode: "STRICT_SEQUENTIAL_SINGLE_KV_V14",
           currentIST: istNow.toISOString().replace("T", " ").slice(0, 19),
-          autoResetWindowIST: "05:30 AM to 09:15 AM IST",
-          isAutoResetWindowNow: isAutoResetWindowIst(istNow),
+          dailyAutoResetTimeIST: "09:15 AM IST (Automatic on first run >= 9:15 AM)",
           duplicateAllowedWindowIST: "09:15 AM to 03:25 PM IST",
+          duplicateBlockedWindowIST: "04:00 PM to 09:00 AM IST (and outside 9:15 AM–3:25 PM)",
           duplicatesAllowedNow: isDuplicateAllowedWindowIst(istNow),
           lastDailyResetDate: state.lastDailyResetDate || "Not yet today",
-          totalUniqueAlertedToday: state.alertedToday.length,
+          totalUniqueAlertedInSession: state.alertedSessionSymbols.length,
           currentCycle: state.cycle,
           batchSizePerRun: BATCH_SIZE,
           nextScheduledBatch: `${nextBatchNum} of 83`,
@@ -1017,7 +1024,7 @@ export default {
       }
 
       return new Response(
-        `NSE Strict Sequential Single-KV Scanner V12 Active (Auto-Reset 5:30–9:15 AM IST | Duplicates Allowed 9:15 AM–3:25 PM IST, Blocked Remaining Time).
+        `NSE Strict Sequential Single-KV Scanner V14 Active (Auto-Reset at 9:15 AM IST | Duplicates Allowed 9:15 AM–3:25 PM IST | Duplicates Blocked 4:00 PM–9:00 AM IST).
 Endpoints: /run | /reset | /hits | /check?symbol=SAMMAANCAP | /status`,
         { status: 200, headers: { "Content-Type": "text/plain" } }
       );
