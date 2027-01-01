@@ -6,10 +6,10 @@ const NSE_RSS_URL = new URL("/content/RSS/Online_announcements.xml", "https://ns
 const MIN_DRAWDOWN_PCT = -90.0; // Gate 1: Drawdown <= -90.0% from All-Time High
 const MIN_CURRENT_PRICE = 20.0; // Gate 2: Current price strictly above ₹20 (CMP > ₹20)
 
-// Batch 30: Strict sequential order (Batch 1/83 -> Batch 2/83 -> Batch 3/83 ... Batch 83/83)
-// No repeat blocking: every cycle re-alerts all matching stocks with latest live price, MCap, and news
+// Batch 30: Strict sequential order (Batch 1/83 -> Batch 2/83 -> ... -> Batch 83/83 -> auto-reset KV & start Cycle N+1 at 1/83)
 const BATCH_SIZE = 30;
 const MAX_MATCHES_PER_RUN = 30;
+const DEFAULT_ORIGIN = "https://bse-live-news-bot.karuppasamyvadivelsvbt1234.workers.dev";
 
 const MEM_STORE = new Map();
 
@@ -21,7 +21,19 @@ function getKv(env) {
   return env?.MARKET_KV || env?.NEWS_KV || null;
 }
 
-async function getStateValue(key, kv = null, baseOrigin = "https://bse-live-news-bot.karuppasamyvadivelsvbt1234.workers.dev") {
+// Global KV-first state reader (prevents edge datacenter cache drift)
+async function getStateValue(key, kv = null, baseOrigin = DEFAULT_ORIGIN, bypassLocalCache = false) {
+  if (kv) {
+    try {
+      const kvVal = await kv.get(key);
+      if (kvVal !== null && kvVal !== undefined) {
+        return kvVal;
+      }
+    } catch (e) {}
+  }
+
+  if (bypassLocalCache) return null;
+
   if (MEM_STORE.has(key)) {
     const entry = MEM_STORE.get(key);
     if (entry.expiresAt > Date.now()) return entry.value;
@@ -37,19 +49,11 @@ async function getStateValue(key, kv = null, baseOrigin = "https://bse-live-news
       return txt;
     }
   } catch (e) {}
-  if (kv) {
-    try {
-      const kvVal = await kv.get(key);
-      if (kvVal !== null && kvVal !== undefined) {
-        MEM_STORE.set(key, { value: kvVal, expiresAt: Date.now() + 3600 * 1000 });
-        return kvVal;
-      }
-    } catch (e) {}
-  }
+
   return null;
 }
 
-async function setStateValue(key, value, ttlSeconds = 172800, kv = null, baseOrigin = "https://bse-live-news-bot.karuppasamyvadivelsvbt1234.workers.dev", writeToKv = true) {
+async function setStateValue(key, value, ttlSeconds = 172800, kv = null, baseOrigin = DEFAULT_ORIGIN, writeToKv = true) {
   const strVal = String(value);
   MEM_STORE.set(key, { value: strVal, expiresAt: Date.now() + ttlSeconds * 1000 });
   try {
@@ -168,10 +172,10 @@ function interleaveAllLetters(stocks) {
 }
 
 async function getNseEqMasterList(kv, todayStr, baseOrigin) {
-  const kvKey = `nse_eq_batch30_noblock_${todayStr}`;
-  const fallbackKey = "nse_eq_batch30_noblock_latest";
+  const kvKey = `nse_eq_master_${todayStr}`;
+  const fallbackKey = "nse_eq_master_latest";
 
-  const cachedRaw = await getStateValue(kvKey, kv, baseOrigin);
+  const cachedRaw = await getStateValue(kvKey, kv, baseOrigin, false);
   if (cachedRaw) return JSON.parse(cachedRaw);
 
   try {
@@ -212,7 +216,7 @@ async function getNseEqMasterList(kv, todayStr, baseOrigin) {
     }
   } catch (e) {}
 
-  const fallbackRaw = await getStateValue(fallbackKey, kv, baseOrigin);
+  const fallbackRaw = await getStateValue(fallbackKey, kv, baseOrigin, false);
   if (fallbackRaw) return JSON.parse(fallbackRaw);
   throw new Error("Failed to load NSE EQUITY_L.csv");
 }
@@ -461,6 +465,12 @@ async function checkStockMarketNews(stock, exchangeItems, allowGnewsFetch = true
     }
   }
 
+  // Sort GOOD/BAD news first so displayed headline matches overallNewsStatus
+  matchedNews.sort((a, b) => {
+    const rank = (s) => (s === "🔴 BAD NEWS" || s === "🟢 GOOD NEWS" ? 0 : 1);
+    return rank(a.sentiment) - rank(b.sentiment);
+  });
+
   let overallNewsStatus = "⚪ NO NEWS";
   if (matchedNews.length > 0) {
     const hasBad = matchedNews.some((n) => n.sentiment === "🔴 BAD NEWS");
@@ -518,9 +528,8 @@ async function sendTelegramDigestChunks(token, chatIds, headerText, blocks, foot
   return sentCount;
 }
 
-// Strict Sequential Batch Order with NO repeat blocking:
-// Batch 1/83 -> Batch 2/83 -> ... -> Batch 83/83 -> wraps back to Batch 1/83 and re-alerts all matches
-async function runStrictOrderNoBlockScan(env, baseOrigin = "https://bse-live-news-bot.karuppasamyvadivelsvbt1234.workers.dev") {
+// Strict Sequential Cycle: Batch 1/83 -> Batch 2/83 -> ... -> Batch 83/83 -> Auto-Reset KV & start Cycle N+1 at Batch 1/83
+async function runStrictOrderNoBlockScan(env, baseOrigin = DEFAULT_ORIGIN) {
   const kv = getKv(env);
   const istNow = getIstDate();
   const todayStr = istNow.toISOString().slice(0, 10).replace(/-/g, "");
@@ -530,22 +539,32 @@ async function runStrictOrderNoBlockScan(env, baseOrigin = "https://bse-live-new
   const totalStocks = stocks.length;
   const totalBatches = Math.ceil(totalStocks / BATCH_SIZE);
 
-  const cursorKey = "nse_batch30_noblock_cursor_idx";
-  const hitsKey = `nse_batch30_noblock_hits_${todayStr}`;
+  // Global KV keys (bypass local edge cache so batches never jump out of order)
+  const cursorKey = "nse_strict_cycle_cursor_idx";
+  const cycleKey = "nse_strict_cycle_number";
+  const hitsKey = "nse_strict_cycle_hits";
 
-  const [cursorRaw, hitsRaw] = await Promise.all([
-    getStateValue(cursorKey, kv, baseOrigin),
-    getStateValue(hitsKey, kv, baseOrigin),
+  const [cursorRaw, cycleRaw, hitsRaw] = await Promise.all([
+    getStateValue(cursorKey, kv, baseOrigin, true),
+    getStateValue(cycleKey, kv, baseOrigin, true),
+    getStateValue(hitsKey, kv, baseOrigin, true),
   ]);
 
   let startIdx = cursorRaw ? parseInt(cursorRaw, 10) : 0;
   if (isNaN(startIdx) || startIdx < 0 || startIdx >= totalStocks) startIdx = 0;
 
+  let currentCycle = cycleRaw ? parseInt(cycleRaw, 10) : 1;
+  if (isNaN(currentCycle) || currentCycle < 1) currentCycle = 1;
+
   const currentBatchNum = Math.floor(startIdx / BATCH_SIZE) + 1;
   const endIdx = Math.min(startIdx + BATCH_SIZE, totalStocks);
   const batch = stocks.slice(startIdx, endIdx);
-  const nextCursor = endIdx >= totalStocks ? 0 : endIdx;
-  const nextBatchNum = Math.floor(nextCursor / BATCH_SIZE) + 1;
+
+  // Check if this batch completes the entire 83-batch cycle
+  const isCycleEnd = endIdx >= totalStocks;
+  const nextCursor = isCycleEnd ? 0 : endIdx;
+  const nextBatchNum = isCycleEnd ? 1 : Math.floor(nextCursor / BATCH_SIZE) + 1;
+  const nextCycle = isCycleEnd ? currentCycle + 1 : currentCycle;
 
   // Step 1: Check all 30 stocks in this batch in strict order
   const quotes = await Promise.all(
@@ -576,9 +595,8 @@ async function runStrictOrderNoBlockScan(env, baseOrigin = "https://bse-live-new
   const existingHits = hitsRaw ? JSON.parse(hitsRaw) : [];
   const newHits = [];
   let newAlertsSent = 0;
-  let hitsUpdated = false;
 
-  // Step 2: Gather Market Cap & 48h News for all matched stocks (NO repeat blocking) and send together
+  // Step 2: Gather Market Cap & 48h News for matched stocks
   if (passedGate1And2.length > 0) {
     const exchangeItems = await fetchExchangeFeeds();
     const { token, chatIds } = getTelegramConfig(env);
@@ -610,6 +628,7 @@ async function runStrictOrderNoBlockScan(env, baseOrigin = "https://bse-live-new
 
       const hitNumber = existingHits.length + 1;
       const hitRecord = {
+        cycle: currentCycle,
         hitNumber,
         batchNumber: `${currentBatchNum}/${totalBatches}`,
         symbol: stock.symbol,
@@ -631,7 +650,6 @@ async function runStrictOrderNoBlockScan(env, baseOrigin = "https://bse-live-new
 
       existingHits.push(hitRecord);
       newHits.push(hitRecord);
-      hitsUpdated = true;
 
       const topHeadline =
         newsReport.headlines.length > 0
@@ -644,32 +662,46 @@ async function runStrictOrderNoBlockScan(env, baseOrigin = "https://bse-live-new
         `<b>#${hitNumber}. ${stock.name}</b> (<code>${stock.symbol}</code>) — <b>${quote.drawdownPct}%</b>\n` +
           `💰 CMP: <b>₹${quote.currentPrice}</b> | ATH: ₹${quote.allTimeHigh}\n` +
           `🏦 Now MCap: ${currentMcapFormatted} [<b>${currentCapCategory}</b>] | Prev Top: ${prevTop.prevTopMcapFormatted} [<b>${prevTop.prevTopCategory}</b>]\n` +
-          `📰 ${newsReport.overallNewsStatus}: ${topHeadline}`
+          `📰 ${topHeadline}`
       );
     }
 
     if (telegramBlocks.length > 0 && token && chatIds.length > 0) {
       const header =
-        `🚨 <b>NSE BATCH ${currentBatchNum}/${totalBatches} COMPLETE (${telegramBlocks.length} Matched | ${timeStrIST} IST)</b>\n` +
+        `🚨 <b>CYCLE #${currentCycle} | NSE BATCH ${currentBatchNum}/${totalBatches} COMPLETE (${telegramBlocks.length} Matched | ${timeStrIST} IST)</b>\n` +
         `Scanned Stocks: ${startIdx}–${endIdx - 1} | Rule: Drawdown &lt;= -90% | CMP &gt; ₹20`;
-      const footer = `✅ <b>Batch ${currentBatchNum}/${totalBatches} Complete</b> — Next: <b>Batch ${nextBatchNum}/${totalBatches}</b> (${nextCursor}–${Math.min(nextCursor + BATCH_SIZE - 1, totalStocks - 1)})`;
+      const footer = isCycleEnd
+        ? `🔄 <b>CYCLE #${currentCycle} COMPLETE (${totalBatches}/${totalBatches})!</b> KV Auto-Reset Done — Starting <b>Cycle #${nextCycle} Batch 1/${totalBatches}</b> (0–${BATCH_SIZE - 1}) next.`
+        : `✅ <b>Batch ${currentBatchNum}/${totalBatches} Complete</b> — Next: <b>Batch ${nextBatchNum}/${totalBatches}</b> (${nextCursor}–${Math.min(nextCursor + BATCH_SIZE - 1, totalStocks - 1)})`;
       await sendTelegramDigestChunks(token, chatIds, header, telegramBlocks, footer);
       newAlertsSent = telegramBlocks.length;
     }
   }
 
-  // Step 3: Save completed cursor so Batch N+1 runs strictly next
-  await setStateValue(cursorKey, String(nextCursor), 172800, kv, baseOrigin, true);
-  if (hitsUpdated) {
-    await setStateValue(hitsKey, JSON.stringify(existingHits.slice(-200)), 172800, kv, baseOrigin, true);
+  // Step 3: Save global KV state; if Batch 83/83 completed, auto-reset hits & cursor for fresh Cycle N+1
+  if (isCycleEnd) {
+    await Promise.all([
+      setStateValue(cursorKey, "0", 172800, kv, baseOrigin, true),
+      setStateValue(cycleKey, String(nextCycle), 172800, kv, baseOrigin, true),
+      setStateValue(hitsKey, "", 172800, kv, baseOrigin, true),
+    ]);
+  } else {
+    await Promise.all([
+      setStateValue(cursorKey, String(nextCursor), 172800, kv, baseOrigin, true),
+      setStateValue(cycleKey, String(currentCycle), 172800, kv, baseOrigin, true),
+      setStateValue(hitsKey, JSON.stringify(existingHits.slice(-250)), 172800, kv, baseOrigin, true),
+    ]);
   }
 
   return {
     status: "executed",
-    mode: "STRICT_ORDER_BATCH_30_NO_BLOCK_V8",
+    mode: "STRICT_SEQUENTIAL_KV_CYCLE_V9",
     dateIST: todayStr,
     timeIST: timeStrIST,
+    cycleNumber: currentCycle,
     completedBatch: `${currentBatchNum} of ${totalBatches}`,
+    cycleCompletedAndAutoReset: isCycleEnd,
+    nextCycleNumber: nextCycle,
     nextBatch: `${nextBatchNum} of ${totalBatches}`,
     activeEqStocksCount: totalStocks,
     scannedRange: `${startIdx}-${endIdx - 1} of ${totalStocks}`,
@@ -679,7 +711,7 @@ async function runStrictOrderNoBlockScan(env, baseOrigin = "https://bse-live-new
     gate2FailedBelowOrEqual20: gate2Failed,
     passedGate1And2Count: passedGate1And2.length,
     newStocksSentToTelegramNow: newAlertsSent,
-    totalHitsToday: existingHits.length,
+    totalHitsInThisCycle: existingHits.length,
     newHitsInThisBatch: newHits,
   };
 }
@@ -687,7 +719,7 @@ async function runStrictOrderNoBlockScan(env, baseOrigin = "https://bse-live-new
 export default {
   async scheduled(event, env, ctx) {
     ctx.waitUntil(
-      runStrictOrderNoBlockScan(env, "https://bse-live-news-bot.karuppasamyvadivelsvbt1234.workers.dev").catch((err) =>
+      runStrictOrderNoBlockScan(env, DEFAULT_ORIGIN).catch((err) =>
         console.error("Scheduled scan error:", err)
       )
     );
@@ -707,21 +739,30 @@ export default {
       }
 
       if (url.pathname === "/reset") {
-        await setStateValue("nse_batch30_noblock_cursor_idx", "0", 172800, kv, baseOrigin, true);
+        await Promise.all([
+          setStateValue("nse_strict_cycle_cursor_idx", "0", 172800, kv, baseOrigin, true),
+          setStateValue("nse_strict_cycle_number", "1", 172800, kv, baseOrigin, true),
+          setStateValue("nse_strict_cycle_hits", "", 172800, kv, baseOrigin, true),
+        ]);
         return Response.json({
           status: "reset_complete",
+          cycleNumber: 1,
           nextBatch: "1 of 83",
           cursorNext: 0,
         });
       }
 
       if (url.pathname === "/hits") {
-        const hitsRaw = await getStateValue(`nse_batch30_noblock_hits_${todayStr}`, kv, baseOrigin);
+        const [hitsRaw, cycleRaw] = await Promise.all([
+          getStateValue("nse_strict_cycle_hits", kv, baseOrigin, true),
+          getStateValue("nse_strict_cycle_number", kv, baseOrigin, true),
+        ]);
         const hits = hitsRaw ? JSON.parse(hitsRaw) : [];
         return Response.json({
           dateIST: todayStr,
-          rule: "Strict Order Batch 30 (No Repeat Blocking) | Drawdown <= -90% | CMP > ₹20 | Current & Prev Top MCap + Large/Mid/Small Cap | 48h Unblocked News",
-          totalHitsToday: hits.length,
+          currentCycle: cycleRaw ? parseInt(cycleRaw, 10) : 1,
+          rule: "Strict Sequential KV Cycle (1/83 -> 83/83 -> Auto-Reset) | Drawdown <= -90% | CMP > ₹20",
+          totalHitsInCurrentCycle: hits.length,
           hits,
         });
       }
@@ -770,29 +811,32 @@ export default {
       }
 
       if (url.pathname === "/status") {
-        const cursorRaw = await getStateValue("nse_batch30_noblock_cursor_idx", kv, baseOrigin);
+        const [cursorRaw, cycleRaw, hitsRaw] = await Promise.all([
+          getStateValue("nse_strict_cycle_cursor_idx", kv, baseOrigin, true),
+          getStateValue("nse_strict_cycle_number", kv, baseOrigin, true),
+          getStateValue("nse_strict_cycle_hits", kv, baseOrigin, true),
+        ]);
         const cursor = cursorRaw ? parseInt(cursorRaw, 10) : 0;
+        const cycle = cycleRaw ? parseInt(cycleRaw, 10) : 1;
         const nextBatchNum = Math.floor(cursor / BATCH_SIZE) + 1;
-        const hitsRaw = await getStateValue(`nse_batch30_noblock_hits_${todayStr}`, kv, baseOrigin);
         const hitsCount = hitsRaw ? JSON.parse(hitsRaw).length : 0;
         return Response.json({
           status: "ok",
-          mode: "STRICT_ORDER_BATCH_30_NO_BLOCK_V8",
+          mode: "STRICT_SEQUENTIAL_KV_CYCLE_V9",
           currentIST: istNow.toISOString().replace("T", " ").slice(0, 19),
+          currentCycle: cycle,
           batchSizePerMinute: BATCH_SIZE,
           nextScheduledBatch: `${nextBatchNum} of 83`,
           currentCursor: cursor,
-          repeatBlocking: "DISABLED (re-alerts every cycle)",
+          kvBindingAttached: Boolean(kv),
           gate1Rule: `Drawdown <= ${MIN_DRAWDOWN_PCT}%`,
           gate2Rule: `Current Price > ₹${MIN_CURRENT_PRICE}`,
-          marketCapDisplay: "Current MCap + Prev Top MCap (ATH) with LARGE CAP / MID CAP / SMALL CAP",
-          gate3Rule: "48h Unblocked Exchange + Market News (🟢 GOOD / 🔴 BAD / 🟡 MARKET / ⚪ NO NEWS)",
-          totalHitsToday: hitsCount,
+          totalHitsInCurrentCycle: hitsCount,
         });
       }
 
       return new Response(
-        `NSE Strict-Order Batch-30 No-Block Scanner V8 Active (Batch 1/83 -> 83/83 -> loops continuously without repeat blocking | Drawdown <= -90% | CMP > ₹20).\nEndpoints: /run | /reset | /hits | /check?symbol=SAMMAANCAP | /status`,
+        `NSE Strict Sequential KV Cycle Scanner V9 Active (Cycle 1/83 -> 83/83 -> Auto-Reset KV -> Cycle 2 1/83).\nEndpoints: /run | /reset | /hits | /check?symbol=SAMMAANCAP | /status`,
         { status: 200, headers: { "Content-Type": "text/plain" } }
       );
     } catch (err) {
