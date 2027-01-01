@@ -10,6 +10,7 @@ const MIN_CURRENT_PRICE = 20.0; // Gate 2: Current price strictly above ₹20 (C
 const BATCH_SIZE = 30;
 const MAX_MATCHES_PER_RUN = 30;
 const DEFAULT_ORIGIN = "https://bse-live-news-bot.karuppasamyvadivelsvbt1234.workers.dev";
+const STATE_KEY = "nse_strict_cycle_state_v12";
 
 const MEM_STORE = new Map();
 
@@ -21,24 +22,42 @@ function getKv(env) {
   return env?.MARKET_KV || env?.NEWS_KV || null;
 }
 
-// Global KV-first state reader (prevents edge datacenter cache drift)
-async function getStateValue(key, kv = null, baseOrigin = DEFAULT_ORIGIN, bypassLocalCache = false) {
-  if (kv) {
+// Time Window Helpers (IST)
+function getIstMinutes(istNow) {
+  return istNow.getUTCHours() * 60 + istNow.getUTCMinutes();
+}
+
+// 5:30 AM IST (330 mins) to 9:15 AM IST (555 mins): Auto-Reset Window
+function isAutoResetWindowIst(istNow) {
+  const mins = getIstMinutes(istNow);
+  return mins >= 330 && mins < 555;
+}
+
+// 9:15 AM IST (555 mins) to 3:25 PM IST (925 mins): Duplicate stocks ALLOWED
+// Remaining time (3:25 PM IST onwards): Duplicate stocks NOT ALLOWED
+function isDuplicateAllowedWindowIst(istNow) {
+  const mins = getIstMinutes(istNow);
+  return mins >= 555 && mins <= 925;
+}
+
+// Single-key state reader (KV-first with Memory/Cache fallback)
+async function getStateValue(key, kv = null, baseOrigin = DEFAULT_ORIGIN, preferKv = true) {
+  if (preferKv && kv) {
     try {
       const kvVal = await kv.get(key);
       if (kvVal !== null && kvVal !== undefined) {
+        MEM_STORE.set(key, { value: kvVal, expiresAt: Date.now() + 3600 * 1000 });
         return kvVal;
       }
     } catch (e) {}
   }
-
-  if (bypassLocalCache) return null;
 
   if (MEM_STORE.has(key)) {
     const entry = MEM_STORE.get(key);
     if (entry.expiresAt > Date.now()) return entry.value;
     MEM_STORE.delete(key);
   }
+
   try {
     const cache = caches.default;
     const cacheUrl = new URL(`/__state/${encodeURIComponent(key)}`, baseOrigin).href;
@@ -49,6 +68,16 @@ async function getStateValue(key, kv = null, baseOrigin = DEFAULT_ORIGIN, bypass
       return txt;
     }
   } catch (e) {}
+
+  if (!preferKv && kv) {
+    try {
+      const kvVal = await kv.get(key);
+      if (kvVal !== null && kvVal !== undefined) {
+        MEM_STORE.set(key, { value: kvVal, expiresAt: Date.now() + 3600 * 1000 });
+        return kvVal;
+      }
+    } catch (e) {}
+  }
 
   return null;
 }
@@ -173,51 +202,42 @@ function interleaveAllLetters(stocks) {
 
 async function getNseEqMasterList(kv, todayStr, baseOrigin) {
   const kvKey = `nse_eq_master_${todayStr}`;
-  const fallbackKey = "nse_eq_master_latest";
 
   const cachedRaw = await getStateValue(kvKey, kv, baseOrigin, false);
   if (cachedRaw) return JSON.parse(cachedRaw);
 
-  try {
-    const resp = await fetch(`${NSE_EQUITY_CSV_URL}?_t=${Date.now()}`, {
-      headers: {
-        "User-Agent":
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        Accept: "text/csv,text/plain,*/*",
-        Referer: "https://www.nseindia.com/",
-      },
-    });
-    if (resp.ok) {
-      const csvText = await resp.text();
-      const lines = csvText.split(/\r?\n/).filter(Boolean);
-      const headers = parseCsvLine(lines[0]).map((h) => h.toUpperCase());
-      const symIdx = headers.findIndex((h) => h === "SYMBOL");
-      const nameIdx = headers.findIndex((h) => h.includes("NAME OF COMPANY"));
-      const seriesIdx = headers.findIndex((h) => h === "SERIES");
+  const resp = await fetch(`${NSE_EQUITY_CSV_URL}?_t=${Date.now()}`, {
+    headers: {
+      "User-Agent":
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      Accept: "text/csv,text/plain,*/*",
+      Referer: "https://www.nseindia.com/",
+    },
+  });
+  if (resp.ok) {
+    const csvText = await resp.text();
+    const lines = csvText.split(/\r?\n/).filter(Boolean);
+    const headers = parseCsvLine(lines[0]).map((h) => h.toUpperCase());
+    const symIdx = headers.findIndex((h) => h === "SYMBOL");
+    const nameIdx = headers.findIndex((h) => h.includes("NAME OF COMPANY"));
+    const seriesIdx = headers.findIndex((h) => h === "SERIES");
 
-      const rawStocks = [];
-      for (let i = 1; i < lines.length; i++) {
-        const cols = parseCsvLine(lines[i]);
-        const symbol = (cols[symIdx >= 0 ? symIdx : 0] || "").trim().toUpperCase();
-        const name = (cols[nameIdx >= 0 ? nameIdx : 1] || "").trim();
-        const series = (cols[seriesIdx >= 0 ? seriesIdx : 2] || "").trim().toUpperCase();
-        if (!symbol || series !== "EQ") continue;
-        rawStocks.push({ symbol, name, normName: normalizeText(name) });
-      }
-      if (rawStocks.length > 100) {
-        const orderedStocks = interleaveAllLetters(rawStocks);
-        const payload = JSON.stringify(orderedStocks);
-        await Promise.all([
-          setStateValue(kvKey, payload, 172800, kv, baseOrigin, true),
-          setStateValue(fallbackKey, payload, 604800, kv, baseOrigin, true),
-        ]);
-        return orderedStocks;
-      }
+    const rawStocks = [];
+    for (let i = 1; i < lines.length; i++) {
+      const cols = parseCsvLine(lines[i]);
+      const symbol = (cols[symIdx >= 0 ? symIdx : 0] || "").trim().toUpperCase();
+      const name = (cols[nameIdx >= 0 ? nameIdx : 1] || "").trim();
+      const series = (cols[seriesIdx >= 0 ? seriesIdx : 2] || "").trim().toUpperCase();
+      if (!symbol || series !== "EQ") continue;
+      rawStocks.push({ symbol, name, normName: normalizeText(name) });
     }
-  } catch (e) {}
+    if (rawStocks.length > 100) {
+      const orderedStocks = interleaveAllLetters(rawStocks);
+      await setStateValue(kvKey, JSON.stringify(orderedStocks), 172800, kv, baseOrigin, true);
+      return orderedStocks;
+    }
+  }
 
-  const fallbackRaw = await getStateValue(fallbackKey, kv, baseOrigin, false);
-  if (fallbackRaw) return JSON.parse(fallbackRaw);
   throw new Error("Failed to load NSE EQUITY_L.csv");
 }
 
@@ -465,7 +485,6 @@ async function checkStockMarketNews(stock, exchangeItems, allowGnewsFetch = true
     }
   }
 
-  // Sort GOOD/BAD news first so displayed headline matches overallNewsStatus
   matchedNews.sort((a, b) => {
     const rank = (s) => (s === "🔴 BAD NEWS" || s === "🟢 GOOD NEWS" ? 0 : 1);
     return rank(a.sentiment) - rank(b.sentiment);
@@ -533,11 +552,9 @@ async function sendTelegramDigestChunks(token, chatIds, headerText, blocks, foot
   return sentCount;
 }
 
-// Sends overall matched stocks summary to Telegram right after Batch 83/83 finishes
 async function sendOverallCycleMatchesToTelegram(token, chatIds, cycleNum, totalBatches, totalStocks, allCycleHits, timeStrIST, nextCycle) {
   if (!token || chatIds.length === 0) return 0;
 
-  // Deduplicate by symbol just in case and sort by deepest drawdown first
   const uniqueMap = new Map();
   for (const h of allCycleHits) {
     uniqueMap.set(h.symbol, h);
@@ -564,57 +581,134 @@ async function sendOverallCycleMatchesToTelegram(token, chatIds, cycleNum, total
       : ["⚪ No stocks matched Drawdown &lt;= -90% and CMP &gt; ₹20 in this cycle."];
 
   const summaryFooter =
-    `🔄 <b>KV AUTO-RESET COMPLETE!</b>\n` +
+    `🔄 <b>CYCLE KV AUTO-RESET COMPLETE!</b>\n` +
     `Starting fresh <b>Cycle #${nextCycle} — Batch 1/${totalBatches}</b> (Stocks 0–${BATCH_SIZE - 1}) on next run.`;
 
   return await sendTelegramDigestChunks(token, chatIds, summaryHeader, summaryBlocks, summaryFooter);
 }
 
-// Strict Sequential Cycle: Batch 1/83 -> Batch 2/83 -> ... -> Batch 83/83 -> Overall Match Summary -> Auto-Reset KV
-async function runStrictOrderNoBlockScan(env, baseOrigin = DEFAULT_ORIGIN) {
+// Single-Key State Storage (1 KV read + 1 KV write per run)
+async function loadCycleState(kv, baseOrigin, todayStr) {
+  const raw = await getStateValue(STATE_KEY, kv, baseOrigin, true);
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      return {
+        cursor: Number(parsed.cursor) || 0,
+        cycle: Number(parsed.cycle) >= 1 ? Number(parsed.cycle) : 1,
+        hits: Array.isArray(parsed.hits) ? parsed.hits : [],
+        alertedToday: Array.isArray(parsed.alertedToday) && parsed.alertedDate === todayStr ? parsed.alertedToday : [],
+        alertedDate: parsed.alertedDate || todayStr,
+        lastDailyResetDate: parsed.lastDailyResetDate || "",
+      };
+    } catch (e) {}
+  }
+  return { cursor: 0, cycle: 1, hits: [], alertedToday: [], alertedDate: todayStr, lastDailyResetDate: "" };
+}
+
+async function saveCycleState(stateObj, kv, baseOrigin, todayStr) {
+  const compactHits = stateObj.hits.slice(-200).map((h) => ({
+    cycle: h.cycle,
+    hitNumber: h.hitNumber,
+    batchNumber: h.batchNumber,
+    symbol: h.symbol,
+    name: h.name,
+    currentPrice: h.currentPrice,
+    allTimeHigh: h.allTimeHigh,
+    drawdownPct: h.drawdownPct,
+    currentMarketCapFormatted: h.currentMarketCapFormatted,
+    currentCapCategory: h.currentCapCategory,
+    overallNewsStatus: h.overallNewsStatus,
+    headlines: h.headlines ? h.headlines.slice(0, 1) : [],
+    timeIST: h.timeIST,
+  }));
+
+  const payload = JSON.stringify({
+    cursor: stateObj.cursor,
+    cycle: stateObj.cycle,
+    hits: compactHits,
+    alertedToday: Array.from(new Set(stateObj.alertedToday || [])).slice(-500),
+    alertedDate: todayStr,
+    lastDailyResetDate: stateObj.lastDailyResetDate || "",
+  });
+
+  return await setStateValue(STATE_KEY, payload, 172800, kv, baseOrigin, true);
+}
+
+async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN, forceManualRun = false) {
   const kv = getKv(env);
   const istNow = getIstDate();
   const todayStr = istNow.toISOString().slice(0, 10).replace(/-/g, "");
   const timeStrIST = istNow.toISOString().slice(11, 19);
 
+  // 1 KV Read for entire state
+  const state = await loadCycleState(kv, baseOrigin, todayStr);
+
+  // Rule 1: Auto-reset between 5:30 AM IST and 9:15 AM IST (once per day)
+  if (!forceManualRun && isAutoResetWindowIst(istNow)) {
+    if (state.lastDailyResetDate !== todayStr) {
+      const kvSaved = await saveCycleState(
+        {
+          cursor: 0,
+          cycle: 1,
+          hits: [],
+          alertedToday: [],
+          alertedDate: todayStr,
+          lastDailyResetDate: todayStr,
+        },
+        kv,
+        baseOrigin,
+        todayStr
+      );
+      return {
+        status: "auto_reset_executed",
+        mode: "DAILY_MORNING_AUTO_RESET_530AM_TO_915AM",
+        dateIST: todayStr,
+        timeIST: timeStrIST,
+        kvWriteSucceeded: kvSaved,
+        nextBatch: "1 of 83",
+        message: "Daily KV auto-reset completed during 5:30 AM – 9:15 AM IST window.",
+      };
+    }
+    return {
+      status: "skipped_already_reset_today",
+      mode: "DAILY_MORNING_AUTO_RESET_530AM_TO_915AM",
+      dateIST: todayStr,
+      timeIST: timeStrIST,
+      nextBatch: "1 of 83",
+      message: "Already auto-reset today; waiting for 9:15 AM IST scan start.",
+    };
+  }
+
+  // Rule 2: Duplicate stocks allowed 9:15 AM – 3:25 PM IST; blocked remaining time
+  const duplicatesAllowedNow = isDuplicateAllowedWindowIst(istNow);
+  const alertedSet = new Set(state.alertedToday || []);
+
   const stocks = await getNseEqMasterList(kv, todayStr, baseOrigin);
   const totalStocks = stocks.length;
   const totalBatches = Math.ceil(totalStocks / BATCH_SIZE);
 
-  // Global KV keys (bypass local edge cache so batches never jump out of order)
-  const cursorKey = "nse_strict_cycle_cursor_idx";
-  const cycleKey = "nse_strict_cycle_number";
-  const hitsKey = "nse_strict_cycle_hits";
-
-  const [cursorRaw, cycleRaw, hitsRaw] = await Promise.all([
-    getStateValue(cursorKey, kv, baseOrigin, true),
-    getStateValue(cycleKey, kv, baseOrigin, true),
-    getStateValue(hitsKey, kv, baseOrigin, true),
-  ]);
-
-  let startIdx = cursorRaw ? parseInt(cursorRaw, 10) : 0;
+  let startIdx = state.cursor;
   if (isNaN(startIdx) || startIdx < 0 || startIdx >= totalStocks) startIdx = 0;
-
-  let currentCycle = cycleRaw ? parseInt(cycleRaw, 10) : 1;
-  if (isNaN(currentCycle) || currentCycle < 1) currentCycle = 1;
+  const currentCycle = state.cycle;
+  const existingHits = state.hits;
 
   const currentBatchNum = Math.floor(startIdx / BATCH_SIZE) + 1;
   const endIdx = Math.min(startIdx + BATCH_SIZE, totalStocks);
   const batch = stocks.slice(startIdx, endIdx);
 
-  // Check if this batch completes the entire 83-batch cycle
   const isCycleEnd = endIdx >= totalStocks;
   const nextCursor = isCycleEnd ? 0 : endIdx;
   const nextBatchNum = isCycleEnd ? 1 : Math.floor(nextCursor / BATCH_SIZE) + 1;
   const nextCycle = isCycleEnd ? currentCycle + 1 : currentCycle;
 
-  // Step 1: Check all 30 stocks in this batch in strict order
   const quotes = await Promise.all(
     batch.map((stock, i) => fetchStockDrawdown(stock.symbol, startIdx + i))
   );
 
   let gate1Failed = 0;
   let gate2Failed = 0;
+  let duplicateSkippedCount = 0;
   const passedGate1And2 = [];
 
   for (let i = 0; i < batch.length; i++) {
@@ -631,15 +725,19 @@ async function runStrictOrderNoBlockScan(env, baseOrigin = DEFAULT_ORIGIN) {
       continue;
     }
 
+    // Outside 9:15 AM – 3:25 PM IST, block stocks already alerted earlier today
+    if (!duplicatesAllowedNow && alertedSet.has(batch[i].symbol)) {
+      duplicateSkippedCount++;
+      continue;
+    }
+
     passedGate1And2.push({ stock: batch[i], quote: q });
   }
 
-  const existingHits = hitsRaw ? JSON.parse(hitsRaw) : [];
   const newHits = [];
   let newAlertsSent = 0;
   const { token, chatIds } = getTelegramConfig(env);
 
-  // Step 2: Gather Market Cap & 48h News for matched stocks in current batch
   if (passedGate1And2.length > 0) {
     const exchangeItems = await fetchExchangeFeeds();
 
@@ -692,6 +790,7 @@ async function runStrictOrderNoBlockScan(env, baseOrigin = DEFAULT_ORIGIN) {
 
       existingHits.push(hitRecord);
       newHits.push(hitRecord);
+      alertedSet.add(stock.symbol);
 
       const topHeadline =
         newsReport.headlines.length > 0
@@ -709,17 +808,20 @@ async function runStrictOrderNoBlockScan(env, baseOrigin = DEFAULT_ORIGIN) {
     }
 
     if (telegramBlocks.length > 0 && token && chatIds.length > 0) {
+      const dupModeLabel = duplicatesAllowedNow ? "Duplicates ALLOWED (9:15 AM–3:25 PM)" : "Duplicates BLOCKED (Unique Only)";
       const header =
         `🚨 <b>CYCLE #${currentCycle} | NSE BATCH ${currentBatchNum}/${totalBatches} COMPLETE (${telegramBlocks.length} Matched | ${timeStrIST} IST)</b>\n` +
-        `Scanned Stocks: ${startIdx}–${endIdx - 1} | Rule: Drawdown &lt;= -90% | CMP &gt; ₹20`;
+        `Scanned Stocks: ${startIdx}–${endIdx - 1} | ${dupModeLabel}`;
       const footer = `✅ <b>Batch ${currentBatchNum}/${totalBatches} Complete</b> — Next: <b>Batch ${nextBatchNum}/${totalBatches}</b> (${nextCursor}–${Math.min(nextCursor + BATCH_SIZE - 1, totalStocks - 1)})`;
       await sendTelegramDigestChunks(token, chatIds, header, telegramBlocks, footer);
       newAlertsSent = telegramBlocks.length;
     }
   }
 
-  // Step 3: When Batch 83/83 finishes, send overall matched stocks of the completed cycle to Telegram, then auto-reset KV
   let overallSummarySent = false;
+  let kvSaved = false;
+  const updatedAlertedList = Array.from(alertedSet);
+
   if (isCycleEnd) {
     await sendOverallCycleMatchesToTelegram(
       token,
@@ -732,29 +834,48 @@ async function runStrictOrderNoBlockScan(env, baseOrigin = DEFAULT_ORIGIN) {
       nextCycle
     );
     overallSummarySent = true;
-
-    await Promise.all([
-      setStateValue(cursorKey, "0", 172800, kv, baseOrigin, true),
-      setStateValue(cycleKey, String(nextCycle), 172800, kv, baseOrigin, true),
-      setStateValue(hitsKey, "", 172800, kv, baseOrigin, true),
-    ]);
+    kvSaved = await saveCycleState(
+      {
+        cursor: 0,
+        cycle: nextCycle,
+        hits: [],
+        alertedToday: updatedAlertedList,
+        alertedDate: todayStr,
+        lastDailyResetDate: state.lastDailyResetDate,
+      },
+      kv,
+      baseOrigin,
+      todayStr
+    );
   } else {
-    await Promise.all([
-      setStateValue(cursorKey, String(nextCursor), 172800, kv, baseOrigin, true),
-      setStateValue(cycleKey, String(currentCycle), 172800, kv, baseOrigin, true),
-      setStateValue(hitsKey, JSON.stringify(existingHits.slice(-300)), 172800, kv, baseOrigin, true),
-    ]);
+    kvSaved = await saveCycleState(
+      {
+        cursor: nextCursor,
+        cycle: currentCycle,
+        hits: existingHits,
+        alertedToday: updatedAlertedList,
+        alertedDate: todayStr,
+        lastDailyResetDate: state.lastDailyResetDate,
+      },
+      kv,
+      baseOrigin,
+      todayStr
+    );
   }
 
   return {
     status: "executed",
-    mode: "STRICT_SEQUENTIAL_KV_CYCLE_V10",
+    mode: "STRICT_SEQUENTIAL_SINGLE_KV_V12",
     dateIST: todayStr,
     timeIST: timeStrIST,
+    duplicateMode: duplicatesAllowedNow ? "ALLOWED (9:15 AM - 3:25 PM IST)" : "BLOCKED (Outside 9:15 AM - 3:25 PM IST)",
+    duplicateStocksSkippedNow: duplicateSkippedCount,
+    totalUniqueSymbolsAlertedToday: updatedAlertedList.length,
     cycleNumber: currentCycle,
     completedBatch: `${currentBatchNum} of ${totalBatches}`,
     cycleCompletedAndAutoReset: isCycleEnd,
     overallMatchesSummarySentToTelegram: overallSummarySent,
+    kvWriteSucceeded: kvSaved,
     nextCycleNumber: nextCycle,
     nextBatch: `${nextBatchNum} of ${totalBatches}`,
     activeEqStocksCount: totalStocks,
@@ -773,7 +894,7 @@ async function runStrictOrderNoBlockScan(env, baseOrigin = DEFAULT_ORIGIN) {
 export default {
   async scheduled(event, env, ctx) {
     ctx.waitUntil(
-      runStrictOrderNoBlockScan(env, DEFAULT_ORIGIN).catch((err) =>
+      runStrictOrderConditionalDupScan(env, DEFAULT_ORIGIN, false).catch((err) =>
         console.error("Scheduled scan error:", err)
       )
     );
@@ -788,18 +909,27 @@ export default {
       const todayStr = istNow.toISOString().slice(0, 10).replace(/-/g, "");
 
       if (url.pathname === "/run") {
-        const res = await runStrictOrderNoBlockScan(env, baseOrigin);
+        const res = await runStrictOrderConditionalDupScan(env, baseOrigin, true);
         return Response.json(res);
       }
 
       if (url.pathname === "/reset") {
-        await Promise.all([
-          setStateValue("nse_strict_cycle_cursor_idx", "0", 172800, kv, baseOrigin, true),
-          setStateValue("nse_strict_cycle_number", "1", 172800, kv, baseOrigin, true),
-          setStateValue("nse_strict_cycle_hits", "", 172800, kv, baseOrigin, true),
-        ]);
+        const saved = await saveCycleState(
+          {
+            cursor: 0,
+            cycle: 1,
+            hits: [],
+            alertedToday: [],
+            alertedDate: todayStr,
+            lastDailyResetDate: todayStr,
+          },
+          kv,
+          baseOrigin,
+          todayStr
+        );
         return Response.json({
           status: "reset_complete",
+          kvWriteSucceeded: saved,
           cycleNumber: 1,
           nextBatch: "1 of 83",
           cursorNext: 0,
@@ -807,17 +937,16 @@ export default {
       }
 
       if (url.pathname === "/hits") {
-        const [hitsRaw, cycleRaw] = await Promise.all([
-          getStateValue("nse_strict_cycle_hits", kv, baseOrigin, true),
-          getStateValue("nse_strict_cycle_number", kv, baseOrigin, true),
-        ]);
-        const hits = hitsRaw ? JSON.parse(hitsRaw) : [];
+        const state = await loadCycleState(kv, baseOrigin, todayStr);
         return Response.json({
           dateIST: todayStr,
-          currentCycle: cycleRaw ? parseInt(cycleRaw, 10) : 1,
-          rule: "Strict Sequential KV Cycle (1/83 -> 83/83 -> Overall Match Summary -> Auto-Reset) | Drawdown <= -90% | CMP > ₹20",
-          totalHitsInCurrentCycle: hits.length,
-          hits,
+          currentCycle: state.cycle,
+          duplicateModeNow: isDuplicateAllowedWindowIst(istNow)
+            ? "ALLOWED (9:15 AM - 3:25 PM IST)"
+            : "BLOCKED (Remaining Time)",
+          totalUniqueAlertedToday: state.alertedToday.length,
+          totalHitsInCurrentCycle: state.hits.length,
+          hits: state.hits,
         });
       }
 
@@ -865,32 +994,31 @@ export default {
       }
 
       if (url.pathname === "/status") {
-        const [cursorRaw, cycleRaw, hitsRaw] = await Promise.all([
-          getStateValue("nse_strict_cycle_cursor_idx", kv, baseOrigin, true),
-          getStateValue("nse_strict_cycle_number", kv, baseOrigin, true),
-          getStateValue("nse_strict_cycle_hits", kv, baseOrigin, true),
-        ]);
-        const cursor = cursorRaw ? parseInt(cursorRaw, 10) : 0;
-        const cycle = cycleRaw ? parseInt(cycleRaw, 10) : 1;
-        const nextBatchNum = Math.floor(cursor / BATCH_SIZE) + 1;
-        const hitsCount = hitsRaw ? JSON.parse(hitsRaw).length : 0;
+        const state = await loadCycleState(kv, baseOrigin, todayStr);
+        const nextBatchNum = Math.floor(state.cursor / BATCH_SIZE) + 1;
         return Response.json({
           status: "ok",
-          mode: "STRICT_SEQUENTIAL_KV_CYCLE_V10",
+          mode: "STRICT_SEQUENTIAL_SINGLE_KV_V12",
           currentIST: istNow.toISOString().replace("T", " ").slice(0, 19),
-          currentCycle: cycle,
-          batchSizePerMinute: BATCH_SIZE,
+          autoResetWindowIST: "05:30 AM to 09:15 AM IST",
+          isAutoResetWindowNow: isAutoResetWindowIst(istNow),
+          duplicateAllowedWindowIST: "09:15 AM to 03:25 PM IST",
+          duplicatesAllowedNow: isDuplicateAllowedWindowIst(istNow),
+          lastDailyResetDate: state.lastDailyResetDate || "Not yet today",
+          totalUniqueAlertedToday: state.alertedToday.length,
+          currentCycle: state.cycle,
+          batchSizePerRun: BATCH_SIZE,
           nextScheduledBatch: `${nextBatchNum} of 83`,
-          currentCursor: cursor,
+          currentCursor: state.cursor,
           kvBindingAttached: Boolean(kv),
-          gate1Rule: `Drawdown <= ${MIN_DRAWDOWN_PCT}%`,
-          gate2Rule: `Current Price > ₹${MIN_CURRENT_PRICE}`,
-          totalHitsInCurrentCycle: hitsCount,
+          kvWritesPerRun: 1,
+          totalHitsInCurrentCycle: state.hits.length,
         });
       }
 
       return new Response(
-        `NSE Strict Sequential KV Cycle Scanner V10 Active (Cycle 1/83 -> 83/83 -> Overall Match Summary -> Auto-Reset KV -> Cycle 2 1/83).\nEndpoints: /run | /reset | /hits | /check?symbol=SAMMAANCAP | /status`,
+        `NSE Strict Sequential Single-KV Scanner V12 Active (Auto-Reset 5:30–9:15 AM IST | Duplicates Allowed 9:15 AM–3:25 PM IST, Blocked Remaining Time).
+Endpoints: /run | /reset | /hits | /check?symbol=SAMMAANCAP | /status`,
         { status: 200, headers: { "Content-Type": "text/plain" } }
       );
     } catch (err) {
