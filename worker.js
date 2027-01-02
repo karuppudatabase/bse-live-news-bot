@@ -4,7 +4,7 @@ const NSE_RSS_URL = new URL("/content/RSS/Online_announcements.xml", "https://ns
 
 // Strict Filter Rules
 const MIN_DRAWDOWN_PCT = -90.0; // Gate 1: Drawdown <= -90.0% from All-Time High
-const MIN_CURRENT_PRICE = 20.0; // Gate 2: Current price strictly above ₹20 (CMP > ₹20)
+const MIN_CURRENT_PRICE = 1.0; // ₹1.00 minimum price filter
 
 // Batch 30: Strict sequential order across ALL 2,473 NSE EQ stocks (Batch 1/83 -> Batch 83/83 -> Overall Match Summary -> Auto-Reset KV)
 const BATCH_SIZE = 30;
