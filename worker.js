@@ -6,7 +6,7 @@ const NSE_RSS_URL = new URL("/content/RSS/Online_announcements.xml", "https://ns
 const MIN_DRAWDOWN_PCT = -90.0; // Gate 1: Drawdown <= -90.0% from All-Time High
 const MIN_CURRENT_PRICE = 20.0; // Gate 2: Current price strictly above ₹20 (CMP > ₹20)
 
-// Batch 30: Strict sequential order (Batch 1/83 -> Batch 2/83 -> ... -> Batch 83/83 -> Overall Match Summary -> Auto-Reset KV)
+// Batch 30: Strict sequential order across ALL 2,473 NSE EQ stocks (Batch 1/83 -> Batch 83/83 -> Overall Match Summary -> Auto-Reset KV)
 const BATCH_SIZE = 30;
 const MAX_MATCHES_PER_RUN = 30;
 const DEFAULT_ORIGIN = "https://bse-live-news-bot.karuppasamyvadivelsvbt1234.workers.dev";
@@ -27,13 +27,20 @@ function getIstMinutes(istNow) {
   return istNow.getUTCHours() * 60 + istNow.getUTCMinutes();
 }
 
+// Active 16-Hour Window: 09:00 AM IST (540 mins) to 01:00 AM IST next day (60 mins)
+// Paused from 01:00 AM IST to 08:59 AM IST (8 hours idle -> 0 KV writes)
+function isWithin16HourActiveWindowIst(istNow) {
+  const mins = getIstMinutes(istNow);
+  return mins >= 540 || mins < 60;
+}
+
 // 9:15 AM IST (555 mins) to 3:25 PM IST (925 mins): Duplicate stocks ALLOWED
 function isDuplicateAllowedWindowIst(istNow) {
   const mins = getIstMinutes(istNow);
   return mins >= 555 && mins <= 925;
 }
 
-// Remaining Time (before 9:15 AM IST and after 3:25 PM IST): Duplicate stocks BLOCKED
+// Remaining Active Time (09:00–09:14 AM IST & 03:26 PM–01:00 AM IST): Duplicate stocks BLOCKED
 function isDuplicateBlockedWindowIst(istNow) {
   return !isDuplicateAllowedWindowIst(istNow);
 }
@@ -659,11 +666,21 @@ async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN
   const istMins = getIstMinutes(istNow);
   const sessionDateStr = getSessionResetDateStr(istNow);
 
+  // Guard: Only run during the 16-hour window (9:00 AM IST to 1:00 AM IST next day) unless manually triggered via /run
+  if (!forceManualRun && !isWithin16HourActiveWindowIst(istNow)) {
+    return {
+      status: "skipped_outside_16h_window",
+      timeIST: timeStrIST,
+      activeWindowIST: "09:00 AM IST to 01:00 AM IST (16 Hours)",
+      pausedWindowIST: "01:00 AM IST to 09:00 AM IST (8 Hours — 0 KV writes)",
+    };
+  }
+
   // 1 KV Read for entire state
   let state = await loadCycleState(kv, baseOrigin, sessionDateStr);
   let autoResetTriggeredAt9Am = false;
 
-  // Automatic Daily Reset every day at 9:00 AM IST (540 mins) — keeps previous cycle/batch intact until 9:00 AM reset
+  // Automatic Daily Reset every day at 9:00 AM IST (540 mins)
   if (!forceManualRun && istMins >= 540 && state.lastDailyResetDate !== todayStr) {
     state = {
       cursor: 0,
@@ -678,7 +695,7 @@ async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN
 
   // Rule:
   // - 9:15 AM to 3:25 PM IST: Duplicate stocks ALLOWED
-  // - Remaining time (before 9:15 AM & after 3:25 PM IST): Duplicate stocks BLOCKED
+  // - Remaining active time (9:00–9:14 AM & 3:26 PM–1:00 AM IST): Duplicate stocks BLOCKED
   const duplicatesAllowedNow = isDuplicateAllowedWindowIst(istNow);
   const duplicatesBlockedNow = isDuplicateBlockedWindowIst(istNow);
   const alertedSet = new Set(state.alertedSessionSymbols || []);
@@ -724,7 +741,6 @@ async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN
       continue;
     }
 
-    // Outside 9:15 AM – 3:25 PM IST, block duplicate stocks entry
     if (duplicatesBlockedNow && alertedSet.has(batch[i].symbol)) {
       duplicateSkippedCount++;
       continue;
@@ -867,9 +883,10 @@ async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN
 
   return {
     status: "executed",
-    mode: "STRICT_SEQUENTIAL_SINGLE_KV_V14",
+    mode: "STRICT_SEQUENTIAL_SINGLE_KV_16H_V15",
     dateIST: todayStr,
     timeIST: timeStrIST,
+    activeScheduleWindowIST: "09:00 AM IST to 01:00 AM IST (16 Hours/Day)",
     autoResetTriggeredAt9Am: autoResetTriggeredAt9Am,
     duplicateMode: duplicatesAllowedNow
       ? "ALLOWED (9:15 AM - 3:25 PM IST)"
@@ -898,6 +915,10 @@ async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN
 
 export default {
   async scheduled(event, env, ctx) {
+    const istNow = getIstDate();
+    if (!isWithin16HourActiveWindowIst(istNow)) {
+      return; // Skip 01:00 AM – 08:59 AM IST without using any KV reads or writes
+    }
     ctx.waitUntil(
       runStrictOrderConditionalDupScan(env, DEFAULT_ORIGIN, false).catch((err) =>
         console.error("Scheduled scan error:", err)
@@ -956,6 +977,30 @@ export default {
         });
       }
 
+      if (url.pathname === "/stocks") {
+        const stocks = await getNseEqMasterList(kv, todayStr, baseOrigin);
+        const totalBatches = Math.ceil(stocks.length / BATCH_SIZE);
+        const q = (url.searchParams.get("q") || "").trim().toUpperCase();
+        const mapped = stocks.map((st, idx) => ({
+          index: idx,
+          batch: `${Math.floor(idx / BATCH_SIZE) + 1}/${totalBatches}`,
+          symbol: st.symbol,
+          name: st.name,
+        }));
+        const filtered = q
+          ? mapped.filter((s) => s.symbol.includes(q) || s.name.toUpperCase().includes(q))
+          : mapped;
+        return Response.json({
+          dateIST: todayStr,
+          totalActiveEqStocks: stocks.length,
+          totalBatches,
+          batchSize: BATCH_SIZE,
+          filterQuery: q || "ALL",
+          returnedCount: filtered.length,
+          stocks: filtered,
+        });
+      }
+
       if (url.pathname === "/check") {
         const sym = (url.searchParams.get("symbol") || "").trim().toUpperCase();
         if (!sym) {
@@ -1004,11 +1049,14 @@ export default {
         const nextBatchNum = Math.floor(state.cursor / BATCH_SIZE) + 1;
         return Response.json({
           status: "ok",
-          mode: "STRICT_SEQUENTIAL_SINGLE_KV_V14",
+          mode: "STRICT_SEQUENTIAL_SINGLE_KV_16H_V15",
           currentIST: istNow.toISOString().replace("T", " ").slice(0, 19),
+          activeScanScheduleIST: "09:00 AM IST to 01:00 AM IST (16 Hours/Day — 960 mins)",
+          pausedHoursIST: "01:00 AM IST to 09:00 AM IST (8 Hours — 0 KV writes)",
+          isWithinActiveWindowNow: isWithin16HourActiveWindowIst(istNow),
           dailyAutoResetTimeIST: "09:00 AM IST (Automatic every day at >= 9:00 AM IST)",
           duplicateAllowedWindowIST: "09:15 AM to 03:25 PM IST",
-          duplicateBlockedWindowIST: "Remaining Time (Before 9:15 AM & After 3:25 PM IST)",
+          duplicateBlockedWindowIST: "09:00–09:14 AM IST & 03:26 PM–01:00 AM IST",
           duplicatesAllowedNow: isDuplicateAllowedWindowIst(istNow),
           lastDailyResetDate: state.lastDailyResetDate || "Not yet today",
           totalUniqueAlertedInSession: state.alertedSessionSymbols.length,
@@ -1023,8 +1071,7 @@ export default {
       }
 
       return new Response(
-        `NSE Strict Sequential Single-KV Scanner V14 Active (Auto-Reset at 9:00 AM IST | Duplicates Allowed 9:15 AM–3:25 PM IST | Duplicates Blocked Remaining Time).
-Endpoints: /run | /reset | /hits | /check?symbol=SAMMAANCAP | /status`,
+        `NSE Strict Sequential Single-KV Scanner V15 Active (09:00 AM – 01:00 AM IST [16 Hours] | Auto-Reset 9:00 AM IST | Duplicates Allowed 9:15 AM–3:25 PM IST | Duplicates Blocked Remaining Time).\nEndpoints: /run | /reset | /hits | /stocks | /check?symbol=SAMMAANCAP | /status`,
         { status: 200, headers: { "Content-Type": "text/plain" } }
       );
     } catch (err) {
