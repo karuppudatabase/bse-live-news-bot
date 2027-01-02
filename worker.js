@@ -21,8 +21,8 @@ const REBOUND_ATH_DRAWDOWN_MIN = -90.0;      // ATH Drawdown >= -90.0%
 const BATCH_SIZE = 30;
 const MAX_MATCHES_PER_RUN = 30;
 const DEFAULT_ORIGIN = "https://bse-live-news-bot.karuppasamyvadivelsvbt1234.workers.dev";
-const STATE_KEY = "nse_strict_cycle_state_v28";
-const LOCK_KEY = "nse_strict_run_lock_v28";
+const STATE_KEY = "nse_strict_cycle_state_v29";
+const LOCK_KEY = "nse_strict_run_lock_v29";
 const STATE_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 Days persistent deduplication
 
 const MEM_STORE = new Map();
@@ -58,12 +58,13 @@ function isDuplicateAllowedWindowIst(istNow) {
   return mins >= 555 && mins <= 925;
 }
 
-// Remaining Active Time (09:00–09:14 AM IST & 03:26 PM–01:00 AM IST): Already-hit stocks (BOTH Type 1 & Type 2) BLOCKED permanently across days
+// Remaining Active Time (09:00–09:14 AM IST & 03:26 PM–01:00 AM IST):
+// ONLY stocks that ALREADY HIT during 09:15 AM – 03:25 PM IST are BLOCKED; brand-new stocks still send!
 function isDuplicateBlockedWindowIst(istNow) {
   return !isDuplicateAllowedWindowIst(istNow);
 }
 
-// Trading Day Key (resets cycle counter every day at 9:00 AM IST = 540 mins, while keeping alertedSymbols blocked)
+// Trading Day Key (resets every day at 9:00 AM IST = 540 mins)
 function getSessionResetDateStr(istNow) {
   const mins = getIstMinutes(istNow);
   const shifted = mins < 540 ? new Date(istNow.getTime() - 24 * 60 * 60 * 1000) : istNow;
@@ -708,19 +709,22 @@ async function sendOverallCycleMatchesToTelegram(token, chatIds, cycleNum, total
 }
 
 // Single-Key State Storage (1 KV read + 1 KV write per run)
-// Note: alertedSessionSymbols persists across daily 9:00 AM resets (up to 30 days) so already-hit stocks stay blocked after 3:25 PM & pre-9:15 AM
+// alertedSessionSymbols tracks every stock that hit today (09:15 AM - 03:25 PM & any new hits after 03:25 PM)
+// Resets every morning at 09:00 AM IST so the new day's 09:15 AM - 03:25 PM session starts fresh
 async function loadCycleState(kv, baseOrigin, sessionDateStr) {
   const raw = await getStateValue(STATE_KEY, kv, baseOrigin, true);
   if (raw) {
     try {
       const parsed = JSON.parse(raw);
+      const isSameSession = parsed.sessionDate === sessionDateStr;
       return {
         cursor: Number(parsed.cursor) || 0,
         cycle: Number(parsed.cycle) >= 1 ? Number(parsed.cycle) : 1,
         hits: Array.isArray(parsed.hits) ? parsed.hits : [],
-        alertedSessionSymbols: Array.isArray(parsed.alertedSessionSymbols)
-          ? parsed.alertedSessionSymbols
-          : [],
+        alertedSessionSymbols:
+          isSameSession && Array.isArray(parsed.alertedSessionSymbols)
+            ? parsed.alertedSessionSymbols
+            : [],
         sessionDate: parsed.sessionDate || sessionDateStr,
         lastDailyResetDate: parsed.lastDailyResetDate || "",
         lastExecutedMinuteKey: parsed.lastExecutedMinuteKey || "",
@@ -821,13 +825,13 @@ async function executeScanInternal(env, baseOrigin = DEFAULT_ORIGIN, forceManual
 
   let autoResetTriggeredAt9Am = false;
 
-  // Automatic Daily Cycle Reset every day at 9:00 AM IST (540 mins) — preserves alertedSessionSymbols so previously hit stocks stay blocked after 3:25 PM
+  // Automatic Daily Reset every day at 9:00 AM IST (540 mins)
   if (!forceManualRun && istMins >= 540 && state.lastDailyResetDate !== todayStr) {
     state = {
       cursor: 0,
       cycle: 1,
       hits: [],
-      alertedSessionSymbols: state.alertedSessionSymbols || [],
+      alertedSessionSymbols: [],
       sessionDate: todayStr,
       lastDailyResetDate: todayStr,
       lastExecutedMinuteKey: "",
@@ -878,7 +882,8 @@ async function executeScanInternal(env, baseOrigin = DEFAULT_ORIGIN, forceManual
     }
 
     // Outside 09:15 AM - 03:25 PM IST (i.e., 09:00-09:14 AM & after 03:25 PM until 01:00 AM):
-    // Block ANY stock (both Type 1 and Type 2) that has already been alerted
+    // - If stock ALREADY HIT during 09:15 AM - 03:25 PM (or earlier today): BLOCK IT (do not send to Telegram)
+    // - If stock is a BRAND-NEW hit that did NOT hit earlier today: ALLOW IT (send to Telegram & record it)
     if (duplicatesBlockedNow && alertedSet.has(batch[i].symbol)) {
       duplicateSkippedCount++;
       continue;
@@ -999,8 +1004,8 @@ async function executeScanInternal(env, baseOrigin = DEFAULT_ORIGIN, forceManual
       if (telegramBlocks.length > 0 && token && chatIds.length > 0) {
         const dupModeLabel = duplicatesAllowedNow
           ? "Duplicates ALLOWED (9:15 AM–3:25 PM)"
-          : "Already-Hit Stocks BLOCKED (After 3:25 PM & Pre-9:15 AM)";
-        const resetNote = autoResetTriggeredAt9Am ? " | 🔄 Cycle Auto-Reset at 9:00 AM" : "";
+          : "NEW Hits Only (9:15 AM–3:25 PM Hits BLOCKED)";
+        const resetNote = autoResetTriggeredAt9Am ? " | 🔄 Auto-Reset at 9:00 AM" : "";
         const header =
           `🚨 <b>CYCLE #${currentCycle} | NSE BATCH ${currentBatchNum}/${totalBatches} — LARGE CAP → SMALL CAP (${telegramBlocks.length} Matched | ${timeStrIST} IST)</b>\n` +
           `Scanned Stocks: ${startIdx}–${endIdx - 1} | ${dupModeLabel}${resetNote}`;
@@ -1065,7 +1070,7 @@ async function executeScanInternal(env, baseOrigin = DEFAULT_ORIGIN, forceManual
 
   return {
     status: "executed",
-    mode: "STRICT_LARGE_TO_SMALL_CAP_ONLY_V28",
+    mode: "STRICT_LARGE_TO_SMALL_CAP_ONLY_V29",
     marketCapFilter: "ONLY Prev Top LARGE CAP (>= ₹85,000 Cr) -> Now SMALL CAP (< ₹28,000 Cr)",
     dateIST: todayStr,
     timeIST: timeStrIST,
@@ -1075,10 +1080,10 @@ async function executeScanInternal(env, baseOrigin = DEFAULT_ORIGIN, forceManual
     autoResetTriggeredAt9Am,
     duplicateMode: duplicatesAllowedNow
       ? "ALLOWED (9:15 AM - 3:25 PM IST)"
-      : "ALREADY-HIT STOCKS BLOCKED (ALL TYPES — 30-DAY MEMORY)",
+      : "NEW HITS ONLY (9:15 AM - 3:25 PM HITS BLOCKED)",
     duplicateStocksSkippedNow: duplicateSkippedCount,
     nonLargeToSmallCapSkippedNow: nonLargeToSmallSkippedCount,
-    totalUniqueSymbolsBlockedAfter325: updatedAlertedList.length,
+    totalUniqueSymbolsHitToday: updatedAlertedList.length,
     cycleNumber: currentCycle,
     completedBatch: `${currentBatchNum} of ${totalBatches}`,
     cycleCompletedAndAutoReset: isCycleEnd,
@@ -1165,7 +1170,6 @@ export default {
           nextBatch: "1 of 83",
           cursorNext: 0,
           preservedBlockedSymbolsCount: preservedBlocked.length,
-          note: "Use /reset?clear_blocked=1 if you also want to clear the already-hit blocked list",
         });
       }
 
@@ -1177,9 +1181,9 @@ export default {
           marketCapFilter: "ONLY Prev Top LARGE CAP -> Now SMALL CAP",
           duplicateModeNow: isDuplicateAllowedWindowIst(istNow)
             ? "ALLOWED (9:15 AM - 3:25 PM IST)"
-            : "ALREADY-HIT STOCKS BLOCKED (ALL TYPES — 30-DAY MEMORY)",
-          totalUniqueBlockedSymbols: state.alertedSessionSymbols.length,
-          blockedSymbolsList: state.alertedSessionSymbols,
+            : "NEW HITS ONLY (9:15 AM - 3:25 PM HITS BLOCKED)",
+          totalUniqueSymbolsHitToday: state.alertedSessionSymbols.length,
+          alreadyHitSymbolsList: state.alertedSessionSymbols,
           totalHitsInCurrentCycle: state.hits.length,
           hits: state.hits,
         });
@@ -1215,7 +1219,7 @@ export default {
           return Response.json({ error: "Provide ?symbol=SAMMAANCAP" }, { status: 400 });
         }
         const state = await loadCycleState(kv, baseOrigin, sessionDateStr);
-        const alreadyHitBefore = (state.alertedSessionSymbols || []).includes(sym);
+        const alreadyHitToday = (state.alertedSessionSymbols || []).includes(sym);
         const quote = await fetchStockDrawdown(sym, 0);
         if (!quote) {
           return Response.json({ symbol: sym, error: "Quote unavailable on Yahoo Finance (.NS)" }, { status: 404 });
@@ -1244,8 +1248,8 @@ export default {
 
         return Response.json({
           symbol: sym,
-          alreadyHitBefore,
-          blockedAfter325Pm: alreadyHitBefore && isDuplicateBlockedWindowIst(istNow),
+          alreadyHitToday,
+          willSendAfter325Pm: passGate1 && isLargeToSmallCap && !alreadyHitToday,
           quote,
           mcapLine: `Now MCap: ${currentMcapFormatted} [${currentCapCategory}] | Prev Top: ${prevTop.prevTopMcapFormatted} [${prevTop.prevTopCategory}]`,
           currentMarketCapCr: currentMcapCr,
@@ -1265,15 +1269,15 @@ export default {
         const nextBatchNum = Math.floor(state.cursor / BATCH_SIZE) + 1;
         return Response.json({
           status: "ok",
-          mode: "STRICT_LARGE_TO_SMALL_CAP_ONLY_V28",
+          mode: "STRICT_LARGE_TO_SMALL_CAP_ONLY_V29",
           marketCapFilter: "ONLY Prev Top LARGE CAP (>= ₹85,000 Cr) -> Now SMALL CAP (< ₹28,000 Cr)",
           currentIST: istNow.toISOString().replace("T", " ").slice(0, 19),
           activeScanScheduleIST: "09:00 AM IST to 01:00 AM IST (16 Hours/Day — 960 mins)",
           pausedHoursIST: "01:00 AM IST to 09:00 AM IST (8 Hours — 0 KV writes)",
           isWithinActiveWindowNow: isWithin16HourActiveWindowIst(istNow),
-          dailyAutoResetTimeIST: "09:00 AM IST (Resets cycle/cursor while keeping already-hit stocks blocked)",
-          duplicateAllowedWindowIST: "09:15 AM to 03:25 PM IST",
-          duplicateBlockedWindowIST: "09:00–09:14 AM IST & 03:26 PM–01:00 AM IST (ALL already-hit stocks blocked for 30 days)",
+          dailyAutoResetTimeIST: "09:00 AM IST (Resets daily session & cycle at 9:00 AM IST)",
+          duplicateAllowedWindowIST: "09:15 AM to 03:25 PM IST (All matching stocks sent & recorded)",
+          duplicateBlockedWindowIST: "09:00–09:14 AM IST & 03:26 PM–01:00 AM IST (9:15–3:25 hits BLOCKED; only brand-new hits sent)",
           duplicatesAllowedNow: isDuplicateAllowedWindowIst(istNow),
           rules: {
             type1: "IPO Start -> Peak ATH -> Current Price drops <= -90.0% from ATH (& CMP > ₹1)",
@@ -1282,7 +1286,7 @@ export default {
           },
           lastDailyResetDate: state.lastDailyResetDate || "Not yet today",
           lastExecutedMinuteKey: state.lastExecutedMinuteKey || "None",
-          totalUniqueBlockedSymbols: state.alertedSessionSymbols.length,
+          totalUniqueSymbolsHitToday: state.alertedSessionSymbols.length,
           currentCycle: state.cycle,
           batchSizePerRun: BATCH_SIZE,
           nextScheduledBatch: `${nextBatchNum} of 83`,
@@ -1294,7 +1298,7 @@ export default {
       }
 
       return new Response(
-        `NSE Strict Sequential Large-Cap to Small-Cap Scanner V28 Active.\n` +
+        `NSE Strict Sequential Large-Cap to Small-Cap Scanner V29 Active.\n` +
         `Filter: Type 1 (ATH <= -90%, CMP > ₹1) OR Type 2 (IPO Start Diff -₹100 to +₹10 & ATH -70% to -90%, no min price limit) + ONLY Prev Top LARGE CAP -> Now SMALL CAP.\n` +
         `Endpoints: /run | /reset | /hits | /stocks | /check?symbol=SAMMAANCAP | /status`,
         { status: 200, headers: { "Content-Type": "text/plain" } }
