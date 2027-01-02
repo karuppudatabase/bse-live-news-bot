@@ -11,7 +11,7 @@ const MIN_TYPE1_PRICE = 1.0;
 const MIN_START_TO_CMP_PRICE_DIFF = -70.0; // Current Price - Start Price >= -₹70
 const REBOUND_ATH_DRAWDOWN_MAX = -70.0;    // ATH Drawdown <= -70.0%
 const REBOUND_ATH_DRAWDOWN_MIN = -90.0;    // ATH Drawdown >= -90.0%
-const MIN_TYPE2_PRICE = 20.0;              // Current price strictly above ₹20 for Type 2
+const MIN_TYPE2_PRICE = 10.0;              // Current price strictly above ₹20 for Type 2
 
 // Batch 30: Strict sequential order across ALL NSE EQ stocks
 const BATCH_SIZE = 30;
