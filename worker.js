@@ -11,6 +11,7 @@ const MIN_TYPE1_PRICE = 1.0;
 // 2) Second Setup (IPO Start -> ATH Peak -> Crash into -70% to -90% zone near/below IPO Start):
 //    - ATH Drawdown between -70.0% and -90.0%
 //    - Current Price vs IPO Start Price difference between -₹100 and +₹10
+//      (Matches all 3 cases in diagram: e.g., IPO 10 -> CMP 13 [+3(+) diff], IPO 10 -> CMP 8 [-2(-) diff], IPO 10 -> CMP -80 [-70(-) diff])
 //    - No minimum price blockage
 const MAX_START_TO_CMP_PRICE_DIFF = 10.0;    // Current Price - IPO Start Price <= +₹10
 const MIN_START_TO_CMP_PRICE_DIFF = -100.0;  // Current Price - IPO Start Price >= -₹100
@@ -21,8 +22,8 @@ const REBOUND_ATH_DRAWDOWN_MIN = -90.0;      // ATH Drawdown >= -90.0%
 const BATCH_SIZE = 30;
 const MAX_MATCHES_PER_RUN = 30;
 const DEFAULT_ORIGIN = "https://bse-live-news-bot.karuppasamyvadivelsvbt1234.workers.dev";
-const STATE_KEY = "nse_strict_cycle_state_v27";
-const LOCK_KEY = "nse_strict_run_lock_v27";
+const STATE_KEY = "nse_strict_cycle_state_v26";
+const LOCK_KEY = "nse_strict_run_lock_v26";
 
 const MEM_STORE = new Map();
 let IN_FLIGHT_PROMISE = null;
@@ -57,7 +58,7 @@ function isDuplicateAllowedWindowIst(istNow) {
   return mins >= 555 && mins <= 925;
 }
 
-// Remaining Active Time (09:00–09:14 AM IST & 03:26 PM–01:00 AM IST): Already-hit stocks (BOTH Type 1 & Type 2) BLOCKED
+// Remaining Active Time (09:00–09:14 AM IST & 03:26 PM–01:00 AM IST): Duplicate stocks BLOCKED (for Type 2 only)
 function isDuplicateBlockedWindowIst(istNow) {
   return !isDuplicateAllowedWindowIst(istNow);
 }
@@ -876,9 +877,9 @@ async function executeScanInternal(env, baseOrigin = DEFAULT_ORIGIN, forceManual
       continue;
     }
 
-    // Outside 09:15 AM - 03:25 PM IST (i.e., 09:00-09:14 AM & after 03:25 PM until 01:00 AM):
-    // Block ANY stock (both Type 1 and Type 2) that has already hit in this session
-    if (duplicatesBlockedNow && alertedSet.has(batch[i].symbol)) {
+    // Never block Type 1 deep crash alerts as duplicates; only deduplicate Type 2-only alerts outside market hours
+    const isType1Alert = q.matchType1DeepCrash;
+    if (!isType1Alert && duplicatesBlockedNow && alertedSet.has(batch[i].symbol)) {
       duplicateSkippedCount++;
       continue;
     }
@@ -998,7 +999,7 @@ async function executeScanInternal(env, baseOrigin = DEFAULT_ORIGIN, forceManual
       if (telegramBlocks.length > 0 && token && chatIds.length > 0) {
         const dupModeLabel = duplicatesAllowedNow
           ? "Duplicates ALLOWED (9:15 AM–3:25 PM)"
-          : "Already-Hit Stocks BLOCKED (After 3:25 PM & Pre-9:15 AM)";
+          : "Type 1 Always Sent | Type 2 Deduplicated";
         const resetNote = autoResetTriggeredAt9Am ? " | 🔄 Auto-Reset at 9:00 AM" : "";
         const header =
           `🚨 <b>CYCLE #${currentCycle} | NSE BATCH ${currentBatchNum}/${totalBatches} — LARGE CAP → SMALL CAP (${telegramBlocks.length} Matched | ${timeStrIST} IST)</b>\n` +
@@ -1064,7 +1065,7 @@ async function executeScanInternal(env, baseOrigin = DEFAULT_ORIGIN, forceManual
 
   return {
     status: "executed",
-    mode: "STRICT_LARGE_TO_SMALL_CAP_ONLY_V27",
+    mode: "STRICT_LARGE_TO_SMALL_CAP_ONLY_V26",
     marketCapFilter: "ONLY Prev Top LARGE CAP (>= ₹85,000 Cr) -> Now SMALL CAP (< ₹28,000 Cr)",
     dateIST: todayStr,
     timeIST: timeStrIST,
@@ -1074,7 +1075,7 @@ async function executeScanInternal(env, baseOrigin = DEFAULT_ORIGIN, forceManual
     autoResetTriggeredAt9Am,
     duplicateMode: duplicatesAllowedNow
       ? "ALLOWED (9:15 AM - 3:25 PM IST)"
-      : "ALREADY-HIT STOCKS BLOCKED (ALL TYPES)",
+      : "TYPE 1 ALWAYS SENT | TYPE 2 DEDUPLICATED",
     duplicateStocksSkippedNow: duplicateSkippedCount,
     nonLargeToSmallCapSkippedNow: nonLargeToSmallSkippedCount,
     totalUniqueSymbolsAlertedInSession: updatedAlertedList.length,
@@ -1171,7 +1172,7 @@ export default {
           marketCapFilter: "ONLY Prev Top LARGE CAP -> Now SMALL CAP",
           duplicateModeNow: isDuplicateAllowedWindowIst(istNow)
             ? "ALLOWED (9:15 AM - 3:25 PM IST)"
-            : "ALREADY-HIT STOCKS BLOCKED (ALL TYPES)",
+            : "TYPE 1 ALWAYS SENT | TYPE 2 DEDUPLICATED",
           totalUniqueAlertedInSession: state.alertedSessionSymbols.length,
           totalHitsInCurrentCycle: state.hits.length,
           hits: state.hits,
@@ -1254,7 +1255,7 @@ export default {
         const nextBatchNum = Math.floor(state.cursor / BATCH_SIZE) + 1;
         return Response.json({
           status: "ok",
-          mode: "STRICT_LARGE_TO_SMALL_CAP_ONLY_V27",
+          mode: "STRICT_LARGE_TO_SMALL_CAP_ONLY_V26",
           marketCapFilter: "ONLY Prev Top LARGE CAP (>= ₹85,000 Cr) -> Now SMALL CAP (< ₹28,000 Cr)",
           currentIST: istNow.toISOString().replace("T", " ").slice(0, 19),
           activeScanScheduleIST: "09:00 AM IST to 01:00 AM IST (16 Hours/Day — 960 mins)",
@@ -1262,7 +1263,7 @@ export default {
           isWithinActiveWindowNow: isWithin16HourActiveWindowIst(istNow),
           dailyAutoResetTimeIST: "09:00 AM IST (Automatic every day at >= 9:00 AM IST)",
           duplicateAllowedWindowIST: "09:15 AM to 03:25 PM IST",
-          duplicateBlockedWindowIST: "09:00–09:14 AM IST & 03:26 PM–01:00 AM IST (ALL already-hit stocks blocked)",
+          duplicateBlockedWindowIST: "09:00–09:14 AM IST & 03:26 PM–01:00 AM IST",
           duplicatesAllowedNow: isDuplicateAllowedWindowIst(istNow),
           rules: {
             type1: "IPO Start -> Peak ATH -> Current Price drops <= -90.0% from ATH (& CMP > ₹1)",
@@ -1283,7 +1284,7 @@ export default {
       }
 
       return new Response(
-        `NSE Strict Sequential Large-Cap to Small-Cap Scanner V27 Active.\n` +
+        `NSE Strict Sequential Large-Cap to Small-Cap Scanner V26 Active.\n` +
         `Filter: Type 1 (ATH <= -90%, CMP > ₹1) OR Type 2 (IPO Start Diff -₹100 to +₹10 & ATH -70% to -90%, no min price limit) + ONLY Prev Top LARGE CAP -> Now SMALL CAP.\n` +
         `Endpoints: /run | /reset | /hits | /stocks | /check?symbol=SAMMAANCAP | /status`,
         { status: 200, headers: { "Content-Type": "text/plain" } }
