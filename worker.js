@@ -17,9 +17,11 @@ const MIN_TYPE2_PRICE = 20.0;              // Current price strictly above ₹20
 const BATCH_SIZE = 30;
 const MAX_MATCHES_PER_RUN = 30;
 const DEFAULT_ORIGIN = "https://bse-live-news-bot.karuppasamyvadivelsvbt1234.workers.dev";
-const STATE_KEY = "nse_strict_cycle_state_v21";
+const STATE_KEY = "nse_strict_cycle_state_v22";
+const LOCK_KEY = "nse_strict_run_lock_v22";
 
 const MEM_STORE = new Map();
+let IN_FLIGHT_PROMISE = null;
 
 function getIstDate() {
   return new Date(Date.now() + 5.5 * 60 * 60 * 1000);
@@ -32,6 +34,11 @@ function getKv(env) {
 // Time Window Helpers (IST)
 function getIstMinutes(istNow) {
   return istNow.getUTCHours() * 60 + istNow.getUTCMinutes();
+}
+
+// Unique YYYYMMDD_HHMM key per IST minute
+function getIstMinuteBucket(istNow) {
+  return istNow.toISOString().slice(0, 16).replace(/[-T:]/g, "");
 }
 
 // Active 16-Hour Window: 09:00 AM IST (540 mins) to 01:00 AM IST next day (60 mins)
@@ -665,8 +672,8 @@ async function sendOverallCycleMatchesToTelegram(token, chatIds, cycleNum, total
 
   const summaryHeader =
     `🏁 <b>CYCLE #${cycleNum} COMPLETE (${totalBatches}/${totalBatches} Batches | ${totalStocks} Stocks Scanned)</b>\n` +
-    `📋 <b>LARGE CAP &rarr; SMALL CAP MATCHES: ${sortedHits.length}</b> (${timeStrIST} IST)\n` +
-    `Filter: Prev Top <b>LARGE CAP</b> &rarr; Now <b>SMALL CAP</b>`;
+    `📋 <b>LARGE CAP → SMALL CAP MATCHES: ${sortedHits.length}</b> (${timeStrIST} IST)\n` +
+    `Filter: Prev Top <b>LARGE CAP</b> → Now <b>SMALL CAP</b>`;
 
   const summaryBlocks =
     sortedHits.length > 0
@@ -677,7 +684,7 @@ async function sendOverallCycleMatchesToTelegram(token, chatIds, cycleNum, total
               : "⚪ NO NEWS";
           const startLine =
             h.startPrice !== null && h.startToCmpPriceDiff !== null
-              ? ` | IPO/Start${h.startYear ? ` (${h.startYear})` : ""}: ₹${h.startPrice} &rarr; ₹${h.currentPrice} (<b>${formatRupeeDiff(h.startToCmpPriceDiff)} diff</b>)`
+              ? ` | IPO/Start${h.startYear ? ` (${h.startYear})` : ""}: ₹${h.startPrice} → ₹${h.currentPrice} (<b>${formatRupeeDiff(h.startToCmpPriceDiff)} diff</b>)`
               : "";
           return (
             `<b>${idx + 1}. ${escapeHtml(h.name)}</b> (<code>${escapeHtml(h.symbol)}</code>) — <b>${h.drawdownPct}%</b> [Batch ${h.batchNumber}]\n` +
@@ -711,6 +718,7 @@ async function loadCycleState(kv, baseOrigin, sessionDateStr) {
             : [],
         sessionDate: parsed.sessionDate || sessionDateStr,
         lastDailyResetDate: parsed.lastDailyResetDate || "",
+        lastExecutedMinuteKey: parsed.lastExecutedMinuteKey || "",
       };
     } catch (e) {}
   }
@@ -721,6 +729,7 @@ async function loadCycleState(kv, baseOrigin, sessionDateStr) {
     alertedSessionSymbols: [],
     sessionDate: sessionDateStr,
     lastDailyResetDate: "",
+    lastExecutedMinuteKey: "",
   };
 }
 
@@ -754,16 +763,18 @@ async function saveCycleState(stateObj, kv, baseOrigin, sessionDateStr) {
     alertedSessionSymbols: Array.from(new Set(stateObj.alertedSessionSymbols || [])).slice(-500),
     sessionDate: sessionDateStr,
     lastDailyResetDate: stateObj.lastDailyResetDate || "",
+    lastExecutedMinuteKey: stateObj.lastExecutedMinuteKey || "",
   });
 
   return await setStateValue(STATE_KEY, payload, 172800, kv, baseOrigin, true);
 }
 
-async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN, forceManualRun = false) {
+async function executeScanInternal(env, baseOrigin = DEFAULT_ORIGIN, forceManualRun = false) {
   const kv = getKv(env);
   const istNow = getIstDate();
   const todayStr = istNow.toISOString().slice(0, 10).replace(/-/g, "");
   const timeStrIST = istNow.toISOString().slice(11, 19);
+  const minuteBucket = getIstMinuteBucket(istNow);
   const istMins = getIstMinutes(istNow);
   const sessionDateStr = getSessionResetDateStr(istNow);
 
@@ -777,8 +788,32 @@ async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN
     };
   }
 
+  // Layer 1 Lock: Check Cache/Memory lock for this exact IST minute (0 KV writes)
+  const activeLock = await getStateValue(LOCK_KEY, null, baseOrigin, false);
+  if (activeLock === minuteBucket) {
+    return {
+      status: "skipped_duplicate_minute_lock",
+      reason: "Already running or executed in this exact IST minute (prevents double Telegram alerts)",
+      timeIST: timeStrIST,
+      minuteBucket,
+    };
+  }
+  await setStateValue(LOCK_KEY, minuteBucket, 65, null, baseOrigin, false);
+
   // 1 KV Read for entire state
   let state = await loadCycleState(kv, baseOrigin, sessionDateStr);
+
+  // Layer 2 Lock: Check persisted lastExecutedMinuteKey in KV state
+  if (state.lastExecutedMinuteKey === minuteBucket) {
+    return {
+      status: "skipped_already_executed_this_minute",
+      reason: "Batch already completed in this IST minute",
+      timeIST: timeStrIST,
+      minuteBucket,
+      nextBatch: `${Math.floor(state.cursor / BATCH_SIZE) + 1} of 83`,
+    };
+  }
+
   let autoResetTriggeredAt9Am = false;
 
   // Automatic Daily Reset every day at 9:00 AM IST (540 mins)
@@ -790,6 +825,7 @@ async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN
       alertedSessionSymbols: [],
       sessionDate: todayStr,
       lastDailyResetDate: todayStr,
+      lastExecutedMinuteKey: "",
     };
     autoResetTriggeredAt9Am = true;
   }
@@ -942,7 +978,7 @@ async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN
 
         const startDiffText =
           quote.startPrice !== null && quote.startToCmpPriceDiff !== null
-            ? `📈 IPO/Start${quote.startYear ? ` (${quote.startYear})` : ""}: ₹${quote.startPrice} &rarr; ₹${quote.currentPrice} (<b>${formatRupeeDiff(quote.startToCmpPriceDiff)} diff</b>)\n`
+            ? `📈 IPO/Start${quote.startYear ? ` (${quote.startYear})` : ""}: ₹${quote.startPrice} → ₹${quote.currentPrice} (<b>${formatRupeeDiff(quote.startToCmpPriceDiff)} diff</b>)\n`
             : "";
 
         telegramBlocks.push(
@@ -961,7 +997,7 @@ async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN
           : "Type 1 Always Sent | Type 2 Deduplicated";
         const resetNote = autoResetTriggeredAt9Am ? " | 🔄 Auto-Reset at 9:00 AM" : "";
         const header =
-          `🚨 <b>CYCLE #${currentCycle} | NSE BATCH ${currentBatchNum}/${totalBatches} — LARGE CAP &rarr; SMALL CAP (${telegramBlocks.length} Matched | ${timeStrIST} IST)</b>\n` +
+          `🚨 <b>CYCLE #${currentCycle} | NSE BATCH ${currentBatchNum}/${totalBatches} — LARGE CAP → SMALL CAP (${telegramBlocks.length} Matched | ${timeStrIST} IST)</b>\n` +
           `Scanned Stocks: ${startIdx}–${endIdx - 1} | ${dupModeLabel}${resetNote}`;
         const footer = `✅ <b>Batch ${currentBatchNum}/${totalBatches} Complete</b> — Next: <b>Batch ${nextBatchNum}/${totalBatches}</b> (${nextCursor}–${Math.min(nextCursor + BATCH_SIZE - 1, totalStocks - 1)})`;
         const tgResult = await sendTelegramDigestChunks(token, chatIds, header, telegramBlocks, footer);
@@ -999,6 +1035,7 @@ async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN
         alertedSessionSymbols: updatedAlertedList,
         sessionDate: sessionDateStr,
         lastDailyResetDate: state.lastDailyResetDate || todayStr,
+        lastExecutedMinuteKey: minuteBucket,
       },
       kv,
       baseOrigin,
@@ -1013,6 +1050,7 @@ async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN
         alertedSessionSymbols: updatedAlertedList,
         sessionDate: sessionDateStr,
         lastDailyResetDate: state.lastDailyResetDate || todayStr,
+        lastExecutedMinuteKey: minuteBucket,
       },
       kv,
       baseOrigin,
@@ -1022,10 +1060,11 @@ async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN
 
   return {
     status: "executed",
-    mode: "STRICT_LARGE_TO_SMALL_CAP_ONLY_V21",
+    mode: "STRICT_LARGE_TO_SMALL_CAP_ONLY_V22",
     marketCapFilter: "ONLY Prev Top LARGE CAP (>= ₹85,000 Cr) -> Now SMALL CAP (< ₹28,000 Cr)",
     dateIST: todayStr,
     timeIST: timeStrIST,
+    minuteBucket,
     activeScheduleWindowIST: "09:00 AM IST to 01:00 AM IST (16 Hours/Day)",
     autoResetTriggeredAt9Am,
     duplicateMode: duplicatesAllowedNow
@@ -1056,6 +1095,17 @@ async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN
   };
 }
 
+// Layer 3 Lock: Single-flight promise per Worker isolate so overlapping requests share one scan
+async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN, forceManualRun = false) {
+  if (IN_FLIGHT_PROMISE) {
+    return await IN_FLIGHT_PROMISE;
+  }
+  IN_FLIGHT_PROMISE = executeScanInternal(env, baseOrigin, forceManualRun).finally(() => {
+    IN_FLIGHT_PROMISE = null;
+  });
+  return await IN_FLIGHT_PROMISE;
+}
+
 export default {
   async scheduled(event, env, ctx) {
     const istNow = getIstDate();
@@ -1084,6 +1134,7 @@ export default {
       }
 
       if (url.pathname === "/reset") {
+        MEM_STORE.delete(LOCK_KEY);
         const saved = await saveCycleState(
           {
             cursor: 0,
@@ -1092,6 +1143,7 @@ export default {
             alertedSessionSymbols: [],
             sessionDate: sessionDateStr,
             lastDailyResetDate: todayStr,
+            lastExecutedMinuteKey: "",
           },
           kv,
           baseOrigin,
@@ -1197,7 +1249,7 @@ export default {
         const nextBatchNum = Math.floor(state.cursor / BATCH_SIZE) + 1;
         return Response.json({
           status: "ok",
-          mode: "STRICT_LARGE_TO_SMALL_CAP_ONLY_V21",
+          mode: "STRICT_LARGE_TO_SMALL_CAP_ONLY_V22",
           marketCapFilter: "ONLY Prev Top LARGE CAP (>= ₹85,000 Cr) -> Now SMALL CAP (< ₹28,000 Cr)",
           currentIST: istNow.toISOString().replace("T", " ").slice(0, 19),
           activeScanScheduleIST: "09:00 AM IST to 01:00 AM IST (16 Hours/Day — 960 mins)",
@@ -1213,6 +1265,7 @@ export default {
             marketCapTransition: "Prev Top LARGE CAP (>= ₹85,000 Cr) -> Now SMALL CAP (< ₹28,000 Cr)",
           },
           lastDailyResetDate: state.lastDailyResetDate || "Not yet today",
+          lastExecutedMinuteKey: state.lastExecutedMinuteKey || "None",
           totalUniqueAlertedInSession: state.alertedSessionSymbols.length,
           currentCycle: state.cycle,
           batchSizePerRun: BATCH_SIZE,
@@ -1225,7 +1278,7 @@ export default {
       }
 
       return new Response(
-        `NSE Strict Sequential Large-Cap to Small-Cap Scanner V21 Active.\n` +
+        `NSE Strict Sequential Large-Cap to Small-Cap Scanner V22 Active.\n` +
         `Filter: Type 1 (ATH <= -90%, CMP > ₹1) OR Type 2 (IPO/Start Diff >= -₹70 & ATH -70% to -90%, CMP > ₹20) + ONLY Prev Top LARGE CAP -> Now SMALL CAP.\n` +
         `Endpoints: /run | /reset | /hits | /stocks | /check?symbol=SAMMAANCAP | /status`,
         { status: 200, headers: { "Content-Type": "text/plain" } }
