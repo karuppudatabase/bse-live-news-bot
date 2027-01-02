@@ -2,28 +2,23 @@ const NSE_EQUITY_CSV_URL = new URL("/content/equities/EQUITY_L.csv", "https://ns
 const BSE_XML_URL = new URL("/data/xml/announcements.xml", "https://www.bseindia.com").href;
 const NSE_RSS_URL = new URL("/content/RSS/Online_announcements.xml", "https://nsearchives.nseindia.com").href;
 
-// Strict Filter Rules (Based on Handwritten Chart Diagram):
-// 1) First Setup (Deep Crash):
-//    IPO Start -> ATH Peak -> Current Price drops below -90% from ATH (ATH Drawdown <= -90.0%, CMP > ₹1)
+// Strict Filter Rules
+// Setup 1 (First — Deep Crash): ATH Drawdown <= -90.0% & CMP > ₹1
 const MIN_DRAWDOWN_PCT = -90.0;
 const MIN_TYPE1_PRICE = 1.0;
 
-// 2) Second Setup (IPO Start -> ATH Peak -> Crash into -70% to -90% zone near/below IPO Start):
-//    - ATH Drawdown between -70.0% and -90.0%
-//    - Current Price vs IPO Start Price difference between -₹100 and +₹10
-//      (Matches all 3 cases in diagram: e.g., IPO 10 -> CMP 13 [+3(+) diff], IPO 10 -> CMP 8 [-2(-) diff], IPO 10 -> CMP -80 [-70(-) diff])
-//    - No minimum price blockage
-const MAX_START_TO_CMP_PRICE_DIFF = 10.0;    // Current Price - IPO Start Price <= +₹10
-const MIN_START_TO_CMP_PRICE_DIFF = -100.0;  // Current Price - IPO Start Price >= -₹100
-const REBOUND_ATH_DRAWDOWN_MAX = -70.0;      // ATH Drawdown <= -70.0%
-const REBOUND_ATH_DRAWDOWN_MIN = -90.0;      // ATH Drawdown >= -90.0%
+// Setup 2 (Second — IPO/Start Price vs Current Price Difference + ATH Drawdown -70% to -90% & CMP > ₹20)
+const MIN_START_TO_CMP_PRICE_DIFF = -70.0; // Current Price - Start Price >= -₹70
+const REBOUND_ATH_DRAWDOWN_MAX = -70.0;    // ATH Drawdown <= -70.0%
+const REBOUND_ATH_DRAWDOWN_MIN = -90.0;    // ATH Drawdown >= -90.0%
+const MIN_TYPE2_PRICE = 20.0;              // Current price strictly above ₹20 for Type 2
 
 // Batch 30: Strict sequential order across ALL NSE EQ stocks
 const BATCH_SIZE = 30;
 const MAX_MATCHES_PER_RUN = 30;
 const DEFAULT_ORIGIN = "https://bse-live-news-bot.karuppasamyvadivelsvbt1234.workers.dev";
-const STATE_KEY = "nse_strict_cycle_state_v26";
-const LOCK_KEY = "nse_strict_run_lock_v26";
+const STATE_KEY = "nse_strict_cycle_state_v22";
+const LOCK_KEY = "nse_strict_run_lock_v22";
 
 const MEM_STORE = new Map();
 let IN_FLIGHT_PROMISE = null;
@@ -340,9 +335,9 @@ async function fetchCurrentMarketCapCrores(symbol, currentPrice) {
   return null;
 }
 
-// Evaluates both setups from your diagram:
-// 1) First Setup: IPO Start -> Peak ATH -> Current Price drops below -90% from ATH (ATH Drawdown <= -90.0%, CMP > ₹1)
-// 2) Second Setup: IPO Start -> Peak ATH -> Current Price drops -70% to -90% from ATH AND (CMP - IPO Start) is between -₹100 and +₹10
+// Evaluates both:
+// 1) First Setup: ATH Drawdown <= -90.0% & CMP > ₹1
+// 2) Second Setup: IPO/Starting Price vs Current Price Rupee Difference (CMP - Start >= -₹70) AND ATH Drawdown between -70% and -90% & CMP > ₹20
 async function fetchStockDrawdown(symbol, hostIdx = 0) {
   const host = hostIdx % 2 === 0 ? "query1.finance.yahoo.com" : "query2.finance.yahoo.com";
   const url = `https://${host}/v8/finance/chart/${encodeURIComponent(symbol)}.NS?range=max&interval=1mo`;
@@ -370,7 +365,7 @@ async function fetchStockDrawdown(symbol, hostIdx = 0) {
     const closes = quoteObj.close || [];
     const timestamps = result.timestamp || [];
 
-    // Find earliest available IPO open / starting price & year
+    // Find earliest available IPO/starting price & year
     let startPrice = null;
     let startYear = null;
     for (let i = 0; i < Math.max(opens.length, closes.length); i++) {
@@ -399,7 +394,7 @@ async function fetchStockDrawdown(symbol, hostIdx = 0) {
     if (!allTimeHigh || allTimeHigh <= 0) return null;
     const drawdownPct = ((currentPrice - allTimeHigh) / allTimeHigh) * 100;
 
-    // Rupee difference between Current Price and IPO Open/Starting Price
+    // Rupee difference between Current Price and IPO/Starting Price
     let startToCmpPriceDiff = null;
     if (startPrice !== null && startPrice > 0) {
       startToCmpPriceDiff = Number((currentPrice - startPrice).toFixed(2));
@@ -409,21 +404,21 @@ async function fetchStockDrawdown(symbol, hostIdx = 0) {
     const matchType1DeepCrash =
       drawdownPct <= MIN_DRAWDOWN_PCT && currentPrice > MIN_TYPE1_PRICE;
 
-    // Check Setup 2 (Second): IPO Open/Start -> CMP Price Diff between -₹100 and +₹10 (inclusive) AND ATH Drawdown between -70% and -90%
+    // Check Setup 2 (Second): IPO/Start -> CMP Price Diff >= -₹70 AND ATH Drawdown between -70% and -90% AND CMP > ₹20
     const matchType2StartPriceDiffAndMidDrop =
+      currentPrice > MIN_TYPE2_PRICE &&
       startToCmpPriceDiff !== null &&
       startToCmpPriceDiff >= MIN_START_TO_CMP_PRICE_DIFF &&
-      startToCmpPriceDiff <= MAX_START_TO_CMP_PRICE_DIFF &&
       drawdownPct <= REBOUND_ATH_DRAWDOWN_MAX &&
       drawdownPct >= REBOUND_ATH_DRAWDOWN_MIN;
 
     let matchTypeLabel = null;
     if (matchType1DeepCrash && matchType2StartPriceDiffAndMidDrop) {
-      matchTypeLabel = "TYPE 1 (ATH ≤ -90%) & TYPE 2 (IPO Start Diff -₹100 to +₹10 & ATH -70% to -90%)";
+      matchTypeLabel = "TYPE 1 (ATH ≤ -90%) & TYPE 2 (IPO/Start Diff ≥ -₹70 & ATH -70% to -90%)";
     } else if (matchType1DeepCrash) {
       matchTypeLabel = "TYPE 1: ATH Drawdown ≤ -90%";
     } else if (matchType2StartPriceDiffAndMidDrop) {
-      matchTypeLabel = "TYPE 2: IPO Start → CMP Diff (-₹100 to +₹10) & ATH Drop -70% to -90%";
+      matchTypeLabel = "TYPE 2: IPO/Start → CMP Price Diff ≥ -₹70 & ATH Drop -70% to -90%";
     }
 
     return {
@@ -689,7 +684,7 @@ async function sendOverallCycleMatchesToTelegram(token, chatIds, cycleNum, total
               : "⚪ NO NEWS";
           const startLine =
             h.startPrice !== null && h.startToCmpPriceDiff !== null
-              ? ` | IPO Start${h.startYear ? ` (${h.startYear})` : ""}: ₹${h.startPrice} → ₹${h.currentPrice} (<b>${formatRupeeDiff(h.startToCmpPriceDiff)} diff</b>)`
+              ? ` | IPO/Start${h.startYear ? ` (${h.startYear})` : ""}: ₹${h.startPrice} → ₹${h.currentPrice} (<b>${formatRupeeDiff(h.startToCmpPriceDiff)} diff</b>)`
               : "";
           return (
             `<b>${idx + 1}. ${escapeHtml(h.name)}</b> (<code>${escapeHtml(h.symbol)}</code>) — <b>${h.drawdownPct}%</b> [Batch ${h.batchNumber}]\n` +
@@ -983,7 +978,7 @@ async function executeScanInternal(env, baseOrigin = DEFAULT_ORIGIN, forceManual
 
         const startDiffText =
           quote.startPrice !== null && quote.startToCmpPriceDiff !== null
-            ? `📈 IPO Start${quote.startYear ? ` (${quote.startYear})` : ""}: ₹${quote.startPrice} → ₹${quote.currentPrice} (<b>${formatRupeeDiff(quote.startToCmpPriceDiff)} diff</b>)\n`
+            ? `📈 IPO/Start${quote.startYear ? ` (${quote.startYear})` : ""}: ₹${quote.startPrice} → ₹${quote.currentPrice} (<b>${formatRupeeDiff(quote.startToCmpPriceDiff)} diff</b>)\n`
             : "";
 
         telegramBlocks.push(
@@ -1065,13 +1060,12 @@ async function executeScanInternal(env, baseOrigin = DEFAULT_ORIGIN, forceManual
 
   return {
     status: "executed",
-    mode: "STRICT_LARGE_TO_SMALL_CAP_ONLY_V26",
+    mode: "STRICT_LARGE_TO_SMALL_CAP_ONLY_V22",
     marketCapFilter: "ONLY Prev Top LARGE CAP (>= ₹85,000 Cr) -> Now SMALL CAP (< ₹28,000 Cr)",
     dateIST: todayStr,
     timeIST: timeStrIST,
     minuteBucket,
     activeScheduleWindowIST: "09:00 AM IST to 01:00 AM IST (16 Hours/Day)",
-    pausedWindowIST: "01:00 AM IST to 09:00 AM IST (8 Hours — 0 KV writes)",
     autoResetTriggeredAt9Am,
     duplicateMode: duplicatesAllowedNow
       ? "ALLOWED (9:15 AM - 3:25 PM IST)"
@@ -1255,7 +1249,7 @@ export default {
         const nextBatchNum = Math.floor(state.cursor / BATCH_SIZE) + 1;
         return Response.json({
           status: "ok",
-          mode: "STRICT_LARGE_TO_SMALL_CAP_ONLY_V26",
+          mode: "STRICT_LARGE_TO_SMALL_CAP_ONLY_V22",
           marketCapFilter: "ONLY Prev Top LARGE CAP (>= ₹85,000 Cr) -> Now SMALL CAP (< ₹28,000 Cr)",
           currentIST: istNow.toISOString().replace("T", " ").slice(0, 19),
           activeScanScheduleIST: "09:00 AM IST to 01:00 AM IST (16 Hours/Day — 960 mins)",
@@ -1266,8 +1260,8 @@ export default {
           duplicateBlockedWindowIST: "09:00–09:14 AM IST & 03:26 PM–01:00 AM IST",
           duplicatesAllowedNow: isDuplicateAllowedWindowIst(istNow),
           rules: {
-            type1: "IPO Start -> Peak ATH -> Current Price drops <= -90.0% from ATH (& CMP > ₹1)",
-            type2: "IPO Start -> Peak ATH -> Current Price drops -70.0% to -90.0% from ATH AND (CMP - IPO Start) between -₹100 and +₹10 (no min price limit)",
+            type1: "ATH Drawdown <= -90.0% & CMP > ₹1",
+            type2: "IPO/Start -> CMP Price Diff >= -₹70 AND ATH Drawdown -70.0% to -90.0% & CMP > ₹20",
             marketCapTransition: "Prev Top LARGE CAP (>= ₹85,000 Cr) -> Now SMALL CAP (< ₹28,000 Cr)",
           },
           lastDailyResetDate: state.lastDailyResetDate || "Not yet today",
@@ -1284,8 +1278,8 @@ export default {
       }
 
       return new Response(
-        `NSE Strict Sequential Large-Cap to Small-Cap Scanner V26 Active.\n` +
-        `Filter: Type 1 (ATH <= -90%, CMP > ₹1) OR Type 2 (IPO Start Diff -₹100 to +₹10 & ATH -70% to -90%, no min price limit) + ONLY Prev Top LARGE CAP -> Now SMALL CAP.\n` +
+        `NSE Strict Sequential Large-Cap to Small-Cap Scanner V22 Active.\n` +
+        `Filter: Type 1 (ATH <= -90%, CMP > ₹1) OR Type 2 (IPO/Start Diff >= -₹70 & ATH -70% to -90%, CMP > ₹20) + ONLY Prev Top LARGE CAP -> Now SMALL CAP.\n` +
         `Endpoints: /run | /reset | /hits | /stocks | /check?symbol=SAMMAANCAP | /status`,
         { status: 200, headers: { "Content-Type": "text/plain" } }
       );
