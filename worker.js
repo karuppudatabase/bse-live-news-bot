@@ -3,22 +3,21 @@ const BSE_XML_URL = new URL("/data/xml/announcements.xml", "https://www.bseindia
 const NSE_RSS_URL = new URL("/content/RSS/Online_announcements.xml", "https://nsearchives.nseindia.com").href;
 
 // Strict Filter Rules
-// Setup 1 (First — Deep Crash): ATH Drawdown <= -90.0% & CMP > ₹20
+// Setup 1 (First — Deep Crash): ATH Drawdown <= -90.0% & CMP > ₹1
 const MIN_DRAWDOWN_PCT = -90.0;
 
-// Setup 2 (Second — IPO/Start Price vs Current Price Difference + ATH Drawdown -50% to -90%)
-// Price difference = Current Price - IPO/Starting Price (e.g. ₹10 -> ₹13 = +₹3 diff, or within -₹2 to -₹70)
-const MIN_START_TO_CMP_PRICE_DIFF = -70.0; // Current Price - Start Price >= -₹70 (covers positive +₹3 and pullbacks down to -₹70)
+// Setup 2 (Second — IPO/Start Price vs Current Price Difference + ATH Drawdown -50% to -90% & CMP > ₹1)
+const MIN_START_TO_CMP_PRICE_DIFF = -70.0; // Current Price - Start Price >= -₹70
 const REBOUND_ATH_DRAWDOWN_MAX = -50.0;    // ATH Drawdown <= -50.0%
 const REBOUND_ATH_DRAWDOWN_MIN = -90.0;    // ATH Drawdown >= -90.0%
 
-const MIN_CURRENT_PRICE = 20.0; // Gate 2: Current price strictly above ₹20 (CMP > ₹20)
+const MIN_CURRENT_PRICE = 1.0; // Gate 2: Current price strictly above ₹1 (CMP > ₹1)
 
 // Batch 30: Strict sequential order across ALL 2,473 NSE EQ stocks (Batch 1/83 -> Batch 83/83 -> Overall Match Summary -> Auto-Reset KV)
 const BATCH_SIZE = 30;
 const MAX_MATCHES_PER_RUN = 30;
 const DEFAULT_ORIGIN = "https://bse-live-news-bot.karuppasamyvadivelsvbt1234.workers.dev";
-const STATE_KEY = "nse_strict_cycle_state_v17";
+const STATE_KEY = "nse_strict_cycle_state_v19";
 
 const MEM_STORE = new Map();
 
@@ -381,7 +380,7 @@ async function fetchStockDrawdown(symbol, hostIdx = 0) {
     if (!allTimeHigh || allTimeHigh <= 0) return null;
     const drawdownPct = ((currentPrice - allTimeHigh) / allTimeHigh) * 100;
 
-    // Rupee difference between Current Price and IPO/Starting Price (No percentage)
+    // Rupee difference between Current Price and IPO/Starting Price
     let startToCmpPriceDiff = null;
     if (startPrice !== null && startPrice > 0) {
       startToCmpPriceDiff = Number((currentPrice - startPrice).toFixed(2));
@@ -399,11 +398,11 @@ async function fetchStockDrawdown(symbol, hostIdx = 0) {
 
     let matchTypeLabel = null;
     if (matchType1DeepCrash && matchType2StartPriceDiffAndMidDrop) {
-      matchTypeLabel = "TYPE 1 (ATH <= -90%) & TYPE 2 (IPO/Start Diff >= -₹70 & ATH -50% to -90%)";
+      matchTypeLabel = "TYPE 1 (ATH <= -90% & CMP > ₹1) & TYPE 2 (IPO/Start Diff >= -₹70 & ATH -50% to -90%)";
     } else if (matchType1DeepCrash) {
-      matchTypeLabel = "TYPE 1: ATH Drawdown <= -90%";
+      matchTypeLabel = "TYPE 1: ATH Drawdown <= -90% & CMP > ₹1";
     } else if (matchType2StartPriceDiffAndMidDrop) {
-      matchTypeLabel = "TYPE 2: IPO/Start -> CMP Price Diff >= -₹70 & ATH Drop -50% to -90%";
+      matchTypeLabel = "TYPE 2: IPO/Start → CMP Price Diff >= -₹70 & ATH Drop -50% to -90%";
     }
 
     return {
@@ -647,7 +646,7 @@ async function sendOverallCycleMatchesToTelegram(token, chatIds, cycleNum, total
   const summaryHeader =
     `🏁 <b>CYCLE #${cycleNum} COMPLETE (${totalBatches}/${totalBatches} Batches | ${totalStocks} Stocks Scanned)</b>\n` +
     `📋 <b>OVERALL MATCHED STOCKS IN THIS CYCLE: ${sortedHits.length}</b> (${timeStrIST} IST)\n` +
-    `Rules: (1) ATH &lt;= -90% OR (2) IPO/Start &rarr; CMP Price Diff &gt;= -₹70 &amp; ATH -50% to -90% | CMP &gt; ₹20`;
+    `Rules: (1) ATH &lt;= -90% OR (2) IPO/Start → CMP Price Diff &gt;= -₹70 &amp; ATH -50% to -90% | CMP &gt; ₹1`;
 
   const summaryBlocks =
     sortedHits.length > 0
@@ -658,7 +657,7 @@ async function sendOverallCycleMatchesToTelegram(token, chatIds, cycleNum, total
               : "⚪ NO NEWS";
           const startLine =
             h.startPrice !== null && h.startToCmpPriceDiff !== null
-              ? ` | IPO/Start${h.startYear ? ` (${h.startYear})` : ""}: ₹${h.startPrice} &rarr; ₹${h.currentPrice} (<b>${formatRupeeDiff(h.startToCmpPriceDiff)} diff</b>)`
+              ? ` | IPO/Start${h.startYear ? ` (${h.startYear})` : ""}: ₹${h.startPrice} → ₹${h.currentPrice} (<b>${formatRupeeDiff(h.startToCmpPriceDiff)} diff</b>)`
               : "";
           return (
             `<b>${idx + 1}. ${h.name}</b> (<code>${h.symbol}</code>) — <b>${h.drawdownPct}%</b> [Batch ${h.batchNumber}]\n` +
@@ -799,7 +798,7 @@ async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN
   );
 
   let gate1FailedBothTypes = 0;
-  let gate2FailedBelowOrEqual20 = 0;
+  let gate2FailedBelowOrEqual1 = 0;
   let duplicateSkippedCount = 0;
   let type1MatchedCount = 0;
   let type2MatchedCount = 0;
@@ -815,9 +814,9 @@ async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN
       continue;
     }
 
-    // Gate 2: CMP > ₹20
+    // Gate 2: CMP > ₹1
     if (q.currentPrice <= MIN_CURRENT_PRICE) {
-      gate2FailedBelowOrEqual20++;
+      gate2FailedBelowOrEqual1++;
       continue;
     }
 
@@ -903,7 +902,7 @@ async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN
 
       const startDiffText =
         quote.startPrice !== null && quote.startToCmpPriceDiff !== null
-          ? `📈 IPO/Start${quote.startYear ? ` (${quote.startYear})` : ""}: ₹${quote.startPrice} &rarr; ₹${quote.currentPrice} (<b>${formatRupeeDiff(quote.startToCmpPriceDiff)} diff</b>)\n`
+          ? `📈 IPO/Start${quote.startYear ? ` (${quote.startYear})` : ""}: ₹${quote.startPrice} → ₹${quote.currentPrice} (<b>${formatRupeeDiff(quote.startToCmpPriceDiff)} diff</b>)\n`
           : "";
 
       telegramBlocks.push(
@@ -977,7 +976,7 @@ async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN
 
   return {
     status: "executed",
-    mode: "STRICT_SEQUENTIAL_PRICE_DIFF_DUAL_SETUP_V17",
+    mode: "STRICT_SEQUENTIAL_PRICE_DIFF_DUAL_SETUP_V19",
     dateIST: todayStr,
     timeIST: timeStrIST,
     activeScheduleWindowIST: "09:00 AM IST to 01:00 AM IST (16 Hours/Day)",
@@ -1001,7 +1000,7 @@ async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN
     type1DeepCrashMatchedCount: type1MatchedCount,
     type2StartPriceDiffAndMidDropMatchedCount: type2MatchedCount,
     gate1FailedBothTypes,
-    gate2FailedBelowOrEqual20,
+    gate2FailedBelowOrEqual1,
     passedGate1And2Count: passedGate1And2.length,
     newStocksSentToTelegramNow: newAlertsSent,
     totalHitsInThisCycle: existingHits.length,
@@ -1134,7 +1133,7 @@ export default {
           prevTopMarketCapFormatted: prevTop.prevTopMcapFormatted,
           prevTopCapCategory: prevTop.prevTopCategory,
           gate1PassType1OrType2: passGate1,
-          gate2PassAbove20: passGate2,
+          gate2PassAbove1: passGate2,
           passedAllGates: passGate1 && passGate2,
           newsReport: newsReport || "Skipped Gate 3 because Gate 1 or Gate 2 did not pass",
         });
@@ -1145,7 +1144,7 @@ export default {
         const nextBatchNum = Math.floor(state.cursor / BATCH_SIZE) + 1;
         return Response.json({
           status: "ok",
-          mode: "STRICT_SEQUENTIAL_PRICE_DIFF_DUAL_SETUP_V17",
+          mode: "STRICT_SEQUENTIAL_PRICE_DIFF_DUAL_SETUP_V19",
           currentIST: istNow.toISOString().replace("T", " ").slice(0, 19),
           activeScanScheduleIST: "09:00 AM IST to 01:00 AM IST (16 Hours/Day — 960 mins)",
           pausedHoursIST: "01:00 AM IST to 09:00 AM IST (8 Hours — 0 KV writes)",
@@ -1155,8 +1154,8 @@ export default {
           duplicateBlockedWindowIST: "09:00–09:14 AM IST & 03:26 PM–01:00 AM IST",
           duplicatesAllowedNow: isDuplicateAllowedWindowIst(istNow),
           rules: {
-            type1: "ATH Drawdown <= -90.0% & CMP > ₹20",
-            type2: "IPO/Start -> CMP Price Diff >= -₹70 (e.g. ₹10 -> ₹13 = +₹3 diff, or within -₹70) AND ATH Drawdown -50.0% to -90.0% & CMP > ₹20",
+            type1: "ATH Drawdown <= -90.0% & CMP > ₹1",
+            type2: "IPO/Start -> CMP Price Diff >= -₹70 AND ATH Drawdown -50.0% to -90.0% & CMP > ₹1",
           },
           lastDailyResetDate: state.lastDailyResetDate || "Not yet today",
           totalUniqueAlertedInSession: state.alertedSessionSymbols.length,
@@ -1171,8 +1170,8 @@ export default {
       }
 
       return new Response(
-        `NSE Strict Sequential Dual-Setup Single-KV Scanner V17 Active.\n` +
-        `Type 1: ATH Drawdown <= -90% | Type 2: IPO/Start -> CMP Price Diff >= -₹70 AND ATH Drawdown -50% to -90% (CMP > ₹20).\n` +
+        `NSE Strict Sequential Dual-Setup Single-KV Scanner V19 Active.\n` +
+        `Type 1: ATH Drawdown <= -90% & CMP > ₹1 | Type 2: IPO/Start -> CMP Price Diff >= -₹70 AND ATH Drawdown -50% to -90% & CMP > ₹1.\n` +
         `Endpoints: /run | /reset | /hits | /stocks | /check?symbol=SAMMAANCAP | /status`,
         { status: 200, headers: { "Content-Type": "text/plain" } }
       );
