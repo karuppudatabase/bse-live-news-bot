@@ -7,17 +7,17 @@ const NSE_RSS_URL = new URL("/content/RSS/Online_announcements.xml", "https://ns
 const MIN_DRAWDOWN_PCT = -90.0;
 const MIN_TYPE1_PRICE = 1.0;
 
-// Setup 2 (Second — IPO/Start Price vs Current Price Difference + ATH Drawdown -50% to -90% & CMP > ₹20)
+// Setup 2 (Second — IPO/Start Price vs Current Price Difference + ATH Drawdown -70% to -90% & CMP > ₹20)
 const MIN_START_TO_CMP_PRICE_DIFF = -70.0; // Current Price - Start Price >= -₹70
-const REBOUND_ATH_DRAWDOWN_MAX = -50.0;    // ATH Drawdown <= -50.0%
+const REBOUND_ATH_DRAWDOWN_MAX = -70.0;    // ATH Drawdown <= -70.0%
 const REBOUND_ATH_DRAWDOWN_MIN = -90.0;    // ATH Drawdown >= -90.0%
 const MIN_TYPE2_PRICE = 20.0;              // Current price strictly above ₹20 for Type 2
 
-// Batch 30: Strict sequential order across ALL NSE EQ stocks (Batch 1/83 -> Batch 83/83 -> Overall Match Summary -> Auto-Reset KV)
+// Batch 30: Strict sequential order across ALL NSE EQ stocks
 const BATCH_SIZE = 30;
 const MAX_MATCHES_PER_RUN = 30;
 const DEFAULT_ORIGIN = "https://bse-live-news-bot.karuppasamyvadivelsvbt1234.workers.dev";
-const STATE_KEY = "nse_strict_cycle_state_v18";
+const STATE_KEY = "nse_strict_cycle_state_v21";
 
 const MEM_STORE = new Map();
 
@@ -330,7 +330,7 @@ async function fetchCurrentMarketCapCrores(symbol, currentPrice) {
 
 // Evaluates both:
 // 1) First Setup: ATH Drawdown <= -90.0% & CMP > ₹1
-// 2) Second Setup: IPO/Starting Price vs Current Price Rupee Difference (CMP - Start >= -₹70) AND ATH Drawdown between -50% and -90% & CMP > ₹20
+// 2) Second Setup: IPO/Starting Price vs Current Price Rupee Difference (CMP - Start >= -₹70) AND ATH Drawdown between -70% and -90% & CMP > ₹20
 async function fetchStockDrawdown(symbol, hostIdx = 0) {
   const host = hostIdx % 2 === 0 ? "query1.finance.yahoo.com" : "query2.finance.yahoo.com";
   const url = `https://${host}/v8/finance/chart/${encodeURIComponent(symbol)}.NS?range=max&interval=1mo`;
@@ -397,7 +397,7 @@ async function fetchStockDrawdown(symbol, hostIdx = 0) {
     const matchType1DeepCrash =
       drawdownPct <= MIN_DRAWDOWN_PCT && currentPrice > MIN_TYPE1_PRICE;
 
-    // Check Setup 2 (Second): IPO/Start -> CMP Price Diff >= -₹70 AND ATH Drawdown between -50% and -90% AND CMP > ₹20
+    // Check Setup 2 (Second): IPO/Start -> CMP Price Diff >= -₹70 AND ATH Drawdown between -70% and -90% AND CMP > ₹20
     const matchType2StartPriceDiffAndMidDrop =
       currentPrice > MIN_TYPE2_PRICE &&
       startToCmpPriceDiff !== null &&
@@ -405,14 +405,13 @@ async function fetchStockDrawdown(symbol, hostIdx = 0) {
       drawdownPct <= REBOUND_ATH_DRAWDOWN_MAX &&
       drawdownPct >= REBOUND_ATH_DRAWDOWN_MIN;
 
-    // HTML-safe labels (using ≤ and ≥ so Telegram HTML parser never blocks Type 1 alerts)
     let matchTypeLabel = null;
     if (matchType1DeepCrash && matchType2StartPriceDiffAndMidDrop) {
-      matchTypeLabel = "TYPE 1 (ATH ≤ -90%) & TYPE 2 (IPO/Start Diff ≥ -₹70 & ATH -50% to -90%)";
+      matchTypeLabel = "TYPE 1 (ATH ≤ -90%) & TYPE 2 (IPO/Start Diff ≥ -₹70 & ATH -70% to -90%)";
     } else if (matchType1DeepCrash) {
       matchTypeLabel = "TYPE 1: ATH Drawdown ≤ -90%";
     } else if (matchType2StartPriceDiffAndMidDrop) {
-      matchTypeLabel = "TYPE 2: IPO/Start → CMP Price Diff ≥ -₹70 & ATH Drop -50% to -90%";
+      matchTypeLabel = "TYPE 2: IPO/Start → CMP Price Diff ≥ -₹70 & ATH Drop -70% to -90%";
     }
 
     return {
@@ -659,12 +658,15 @@ async function sendOverallCycleMatchesToTelegram(token, chatIds, cycleNum, total
   for (const h of allCycleHits) {
     uniqueMap.set(h.symbol, h);
   }
-  const sortedHits = Array.from(uniqueMap.values()).sort((a, b) => a.drawdownPct - b.drawdownPct);
+  // Only include Large Cap -> Small Cap (Prev Top LARGE CAP & Now SMALL CAP)
+  const sortedHits = Array.from(uniqueMap.values())
+    .filter((h) => h.prevTopCapCategory === "LARGE CAP" && h.currentCapCategory === "SMALL CAP")
+    .sort((a, b) => a.drawdownPct - b.drawdownPct);
 
   const summaryHeader =
     `🏁 <b>CYCLE #${cycleNum} COMPLETE (${totalBatches}/${totalBatches} Batches | ${totalStocks} Stocks Scanned)</b>\n` +
-    `📋 <b>OVERALL MATCHED STOCKS IN THIS CYCLE: ${sortedHits.length}</b> (${timeStrIST} IST)\n` +
-    `Rules: (1) ATH &le; -90% (CMP &gt; ₹1) OR (2) IPO/Start &rarr; CMP Price Diff &ge; -₹70 &amp; ATH -50% to -90% (CMP &gt; ₹20)`;
+    `📋 <b>LARGE CAP &rarr; SMALL CAP MATCHES: ${sortedHits.length}</b> (${timeStrIST} IST)\n` +
+    `Filter: Prev Top <b>LARGE CAP</b> &rarr; Now <b>SMALL CAP</b>`;
 
   const summaryBlocks =
     sortedHits.length > 0
@@ -680,10 +682,11 @@ async function sendOverallCycleMatchesToTelegram(token, chatIds, cycleNum, total
           return (
             `<b>${idx + 1}. ${escapeHtml(h.name)}</b> (<code>${escapeHtml(h.symbol)}</code>) — <b>${h.drawdownPct}%</b> [Batch ${h.batchNumber}]\n` +
             `🏷 <b>${h.matchTypeLabel}</b>\n` +
-            `💰 CMP: <b>₹${h.currentPrice}</b> | ATH: ₹${h.allTimeHigh}${startLine} | 🏦 MCap: ${h.currentMarketCapFormatted} [<b>${h.currentCapCategory}</b>] | ${newsBadge}`
+            `💰 CMP: <b>₹${h.currentPrice}</b> | ATH: ₹${h.allTimeHigh}${startLine}\n` +
+            `Now MCap: ${h.currentMarketCapFormatted} [<b>${h.currentCapCategory}</b>] | Prev Top: ${h.prevTopMarketCapFormatted} [<b>${h.prevTopCapCategory}</b>] | ${newsBadge}`
           );
         })
-      : ["⚪ No stocks matched Type 1 or Type 2 rules in this cycle."];
+      : ["⚪ No Large Cap → Small Cap stocks matched in this cycle."];
 
   const summaryFooter =
     `🔄 <b>CYCLE KV AUTO-RESET COMPLETE!</b>\n` +
@@ -737,6 +740,8 @@ async function saveCycleState(stateObj, kv, baseOrigin, sessionDateStr) {
     startToCmpPriceDiff: h.startToCmpPriceDiff,
     currentMarketCapFormatted: h.currentMarketCapFormatted,
     currentCapCategory: h.currentCapCategory,
+    prevTopMarketCapFormatted: h.prevTopMarketCapFormatted,
+    prevTopCapCategory: h.prevTopCapCategory,
     overallNewsStatus: h.overallNewsStatus,
     headlines: h.headlines ? h.headlines.slice(0, 1) : [],
     timeIST: h.timeIST,
@@ -817,6 +822,7 @@ async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN
 
   let gate1FailedBothTypes = 0;
   let duplicateSkippedCount = 0;
+  let nonLargeToSmallSkippedCount = 0;
   let type1MatchedCount = 0;
   let type2MatchedCount = 0;
   const passedGate1And2 = [];
@@ -825,9 +831,6 @@ async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN
     const q = quotes[i];
     if (!q) continue;
 
-    // Gate 1 & 2 combined inside fetchStockDrawdown:
-    // Setup 1: ATH <= -90% & CMP > ₹1
-    // Setup 2: IPO/Start -> CMP Price Diff >= -₹70 & ATH Drawdown -50% to -90% & CMP > ₹20
     if (!q.matchType1DeepCrash && !q.matchType2StartPriceDiffAndMidDrop) {
       gate1FailedBothTypes++;
       continue;
@@ -852,101 +855,121 @@ async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN
   const { token, chatIds } = getTelegramConfig(env);
 
   if (passedGate1And2.length > 0) {
-    const exchangeItems = await fetchExchangeFeeds();
+    // Fetch Market Cap for ALL Gate 1 & 2 candidates in this batch (up to 30) so we can strictly filter Large Cap -> Small Cap
+    const mcapList = await Promise.all(
+      passedGate1And2.map((m) => fetchCurrentMarketCapCrores(m.stock.symbol, m.quote.currentPrice))
+    );
 
-    const targets = passedGate1And2.slice(0, MAX_MATCHES_PER_RUN);
-    const [mcapList, newsReports] = await Promise.all([
-      Promise.all(
-        targets.map((m, idx) =>
-          idx < 8 ? fetchCurrentMarketCapCrores(m.stock.symbol, m.quote.currentPrice) : Promise.resolve(null)
-        )
-      ),
-      Promise.all(
-        targets.map((m, idx) =>
-          checkStockMarketNews(m.stock, exchangeItems, idx < 7)
-        )
-      ),
-    ]);
-
-    const telegramBlocks = [];
-
-    for (let i = 0; i < targets.length; i++) {
-      const { stock, quote } = targets[i];
+    const largeToSmallTargets = [];
+    for (let i = 0; i < passedGate1And2.length; i++) {
+      const { stock, quote } = passedGate1And2[i];
       const currentMcapCr = mcapList[i];
-      const newsReport = newsReports[i];
-
       const currentCapCategory = getMarketCapCategory(currentMcapCr);
       const currentMcapFormatted = formatMarketCap(currentMcapCr);
       const prevTop = computePrevTopMarketCap(currentMcapCr, quote.currentPrice, quote.allTimeHigh);
 
-      const hitNumber = existingHits.length + 1;
-      const hitRecord = {
-        cycle: currentCycle,
-        hitNumber,
-        batchNumber: `${currentBatchNum}/${totalBatches}`,
-        matchTypeLabel: quote.matchTypeLabel,
-        symbol: stock.symbol,
-        name: stock.name,
-        currentPrice: quote.currentPrice,
-        allTimeHigh: quote.allTimeHigh,
-        drawdownPct: quote.drawdownPct,
-        startPrice: quote.startPrice,
-        startYear: quote.startYear,
-        startToCmpPriceDiff: quote.startToCmpPriceDiff,
-        currentMarketCapCr: currentMcapCr,
-        currentMarketCapFormatted: currentMcapFormatted,
-        currentCapCategory,
-        prevTopMarketCapCr: prevTop.prevTopMcapCr,
-        prevTopMarketCapFormatted: prevTop.prevTopMcapFormatted,
-        prevTopCapCategory: prevTop.prevTopCategory,
-        overallNewsStatus: newsReport.overallNewsStatus,
-        newsCount: newsReport.newsCount,
-        headlines: newsReport.headlines,
-        timeIST: timeStrIST,
-      };
-
-      existingHits.push(hitRecord);
-      newHits.push(hitRecord);
-      alertedSet.add(stock.symbol);
-
-      const safeTitle = newsReport.headlines.length > 0 ? escapeHtml(newsReport.headlines[0].title) : "";
-      const safeSource = newsReport.headlines.length > 0 ? escapeHtml(newsReport.headlines[0].source) : "";
-      const topHeadline =
-        newsReport.headlines.length > 0
-          ? `${newsReport.headlines[0].sentiment} (${safeSource}): ${safeTitle}${
-              newsReport.headlines[0].link ? ` (<a href="${newsReport.headlines[0].link}">Link</a>)` : ""
-            }`
-          : "⚪ NO NEWS (Past 48h)";
-
-      const startDiffText =
-        quote.startPrice !== null && quote.startToCmpPriceDiff !== null
-          ? `📈 IPO/Start${quote.startYear ? ` (${quote.startYear})` : ""}: ₹${quote.startPrice} &rarr; ₹${quote.currentPrice} (<b>${formatRupeeDiff(quote.startToCmpPriceDiff)} diff</b>)\n`
-          : "";
-
-      telegramBlocks.push(
-        `<b>#${hitNumber}. ${escapeHtml(stock.name)}</b> (<code>${escapeHtml(stock.symbol)}</code>) — <b>${quote.drawdownPct}%</b>\n` +
-          `🏷 <b>${quote.matchTypeLabel}</b>\n` +
-          `💰 CMP: <b>₹${quote.currentPrice}</b> | ATH: ₹${quote.allTimeHigh} (<b>${quote.drawdownPct}%</b>)\n` +
-          startDiffText +
-          `🏦 Now MCap: ${currentMcapFormatted} [<b>${currentCapCategory}</b>] | Prev Top: ${prevTop.prevTopMcapFormatted} [<b>${prevTop.prevTopCategory}</b>]\n` +
-          `📰 ${topHeadline}`
-      );
+      // STRICT FILTER: Only stocks whose Prev Top was LARGE CAP (>= ₹85,000 Cr) and Now MCap is SMALL CAP (< ₹28,000 Cr)
+      if (
+        currentMcapCr !== null &&
+        currentMcapCr > 0 &&
+        prevTop.prevTopCategory === "LARGE CAP" &&
+        currentCapCategory === "SMALL CAP"
+      ) {
+        largeToSmallTargets.push({
+          stock,
+          quote,
+          currentMcapCr,
+          currentMcapFormatted,
+          currentCapCategory,
+          prevTop,
+        });
+      } else {
+        nonLargeToSmallSkippedCount++;
+      }
     }
 
-    if (telegramBlocks.length > 0 && token && chatIds.length > 0) {
-      const dupModeLabel = duplicatesAllowedNow
-        ? "Duplicates ALLOWED (9:15 AM–3:25 PM)"
-        : "Type 1 Always Sent | Type 2 Deduplicated";
-      const resetNote = autoResetTriggeredAt9Am ? " | 🔄 Auto-Reset at 9:00 AM" : "";
-      const header =
-        `🚨 <b>CYCLE #${currentCycle} | NSE BATCH ${currentBatchNum}/${totalBatches} COMPLETE (${telegramBlocks.length} Matched | ${timeStrIST} IST)</b>\n` +
-        `Scanned Stocks: ${startIdx}–${endIdx - 1} | ${dupModeLabel}${resetNote}`;
-      const footer = `✅ <b>Batch ${currentBatchNum}/${totalBatches} Complete</b> — Next: <b>Batch ${nextBatchNum}/${totalBatches}</b> (${nextCursor}–${Math.min(nextCursor + BATCH_SIZE - 1, totalStocks - 1)})`;
-      const tgResult = await sendTelegramDigestChunks(token, chatIds, header, telegramBlocks, footer);
-      newAlertsSent = tgResult.sentCount;
-      telegramErrors = tgResult.errors;
-    } else if (telegramBlocks.length > 0) {
-      telegramErrors.push("TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID not configured");
+    if (largeToSmallTargets.length > 0) {
+      const exchangeItems = await fetchExchangeFeeds();
+      const targets = largeToSmallTargets.slice(0, MAX_MATCHES_PER_RUN);
+      const newsReports = await Promise.all(
+        targets.map((m, idx) => checkStockMarketNews(m.stock, exchangeItems, idx < 10))
+      );
+
+      const telegramBlocks = [];
+
+      for (let i = 0; i < targets.length; i++) {
+        const { stock, quote, currentMcapCr, currentMcapFormatted, currentCapCategory, prevTop } = targets[i];
+        const newsReport = newsReports[i];
+
+        const hitNumber = existingHits.length + 1;
+        const hitRecord = {
+          cycle: currentCycle,
+          hitNumber,
+          batchNumber: `${currentBatchNum}/${totalBatches}`,
+          matchTypeLabel: quote.matchTypeLabel,
+          symbol: stock.symbol,
+          name: stock.name,
+          currentPrice: quote.currentPrice,
+          allTimeHigh: quote.allTimeHigh,
+          drawdownPct: quote.drawdownPct,
+          startPrice: quote.startPrice,
+          startYear: quote.startYear,
+          startToCmpPriceDiff: quote.startToCmpPriceDiff,
+          currentMarketCapCr: currentMcapCr,
+          currentMarketCapFormatted: currentMcapFormatted,
+          currentCapCategory,
+          prevTopMarketCapCr: prevTop.prevTopMcapCr,
+          prevTopMarketCapFormatted: prevTop.prevTopMcapFormatted,
+          prevTopCapCategory: prevTop.prevTopCategory,
+          overallNewsStatus: newsReport.overallNewsStatus,
+          newsCount: newsReport.newsCount,
+          headlines: newsReport.headlines,
+          timeIST: timeStrIST,
+        };
+
+        existingHits.push(hitRecord);
+        newHits.push(hitRecord);
+        alertedSet.add(stock.symbol);
+
+        const safeTitle = newsReport.headlines.length > 0 ? escapeHtml(newsReport.headlines[0].title) : "";
+        const safeSource = newsReport.headlines.length > 0 ? escapeHtml(newsReport.headlines[0].source) : "";
+        const topHeadline =
+          newsReport.headlines.length > 0
+            ? `${newsReport.headlines[0].sentiment} (${safeSource}): ${safeTitle}${
+                newsReport.headlines[0].link ? ` (<a href="${newsReport.headlines[0].link}">Link</a>)` : ""
+              }`
+            : "⚪ NO NEWS (Past 48h)";
+
+        const startDiffText =
+          quote.startPrice !== null && quote.startToCmpPriceDiff !== null
+            ? `📈 IPO/Start${quote.startYear ? ` (${quote.startYear})` : ""}: ₹${quote.startPrice} &rarr; ₹${quote.currentPrice} (<b>${formatRupeeDiff(quote.startToCmpPriceDiff)} diff</b>)\n`
+            : "";
+
+        telegramBlocks.push(
+          `<b>#${hitNumber}. ${escapeHtml(stock.name)}</b> (<code>${escapeHtml(stock.symbol)}</code>) — <b>${quote.drawdownPct}%</b>\n` +
+            `🏷 <b>${quote.matchTypeLabel}</b>\n` +
+            `💰 CMP: <b>₹${quote.currentPrice}</b> | ATH: ₹${quote.allTimeHigh} (<b>${quote.drawdownPct}%</b>)\n` +
+            startDiffText +
+            `Now MCap: ${currentMcapFormatted} [<b>${currentCapCategory}</b>] | Prev Top: ${prevTop.prevTopMcapFormatted} [<b>${prevTop.prevTopCategory}</b>]\n` +
+            `📰 ${topHeadline}`
+        );
+      }
+
+      if (telegramBlocks.length > 0 && token && chatIds.length > 0) {
+        const dupModeLabel = duplicatesAllowedNow
+          ? "Duplicates ALLOWED (9:15 AM–3:25 PM)"
+          : "Type 1 Always Sent | Type 2 Deduplicated";
+        const resetNote = autoResetTriggeredAt9Am ? " | 🔄 Auto-Reset at 9:00 AM" : "";
+        const header =
+          `🚨 <b>CYCLE #${currentCycle} | NSE BATCH ${currentBatchNum}/${totalBatches} — LARGE CAP &rarr; SMALL CAP (${telegramBlocks.length} Matched | ${timeStrIST} IST)</b>\n` +
+          `Scanned Stocks: ${startIdx}–${endIdx - 1} | ${dupModeLabel}${resetNote}`;
+        const footer = `✅ <b>Batch ${currentBatchNum}/${totalBatches} Complete</b> — Next: <b>Batch ${nextBatchNum}/${totalBatches}</b> (${nextCursor}–${Math.min(nextCursor + BATCH_SIZE - 1, totalStocks - 1)})`;
+        const tgResult = await sendTelegramDigestChunks(token, chatIds, header, telegramBlocks, footer);
+        newAlertsSent = tgResult.sentCount;
+        telegramErrors = tgResult.errors;
+      } else if (telegramBlocks.length > 0) {
+        telegramErrors.push("TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID not configured");
+      }
     }
   }
 
@@ -999,7 +1022,8 @@ async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN
 
   return {
     status: "executed",
-    mode: "STRICT_SEQUENTIAL_PRICE_DIFF_DUAL_SETUP_V18_TYPE1_FIXED",
+    mode: "STRICT_LARGE_TO_SMALL_CAP_ONLY_V21",
+    marketCapFilter: "ONLY Prev Top LARGE CAP (>= ₹85,000 Cr) -> Now SMALL CAP (< ₹28,000 Cr)",
     dateIST: todayStr,
     timeIST: timeStrIST,
     activeScheduleWindowIST: "09:00 AM IST to 01:00 AM IST (16 Hours/Day)",
@@ -1008,6 +1032,7 @@ async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN
       ? "ALLOWED (9:15 AM - 3:25 PM IST)"
       : "TYPE 1 ALWAYS SENT | TYPE 2 DEDUPLICATED",
     duplicateStocksSkippedNow: duplicateSkippedCount,
+    nonLargeToSmallCapSkippedNow: nonLargeToSmallSkippedCount,
     totalUniqueSymbolsAlertedInSession: updatedAlertedList.length,
     cycleNumber: currentCycle,
     completedBatch: `${currentBatchNum} of ${totalBatches}`,
@@ -1086,6 +1111,7 @@ export default {
         return Response.json({
           dateIST: todayStr,
           currentCycle: state.cycle,
+          marketCapFilter: "ONLY Prev Top LARGE CAP -> Now SMALL CAP",
           duplicateModeNow: isDuplicateAllowedWindowIst(istNow)
             ? "ALLOWED (9:15 AM - 3:25 PM IST)"
             : "TYPE 1 ALWAYS SENT | TYPE 2 DEDUPLICATED",
@@ -1134,9 +1160,14 @@ export default {
         const currentCapCategory = getMarketCapCategory(currentMcapCr);
         const currentMcapFormatted = formatMarketCap(currentMcapCr);
         const prevTop = computePrevTopMarketCap(currentMcapCr, quote.currentPrice, quote.allTimeHigh);
+        const isLargeToSmallCap =
+          currentMcapCr !== null &&
+          currentMcapCr > 0 &&
+          prevTop.prevTopCategory === "LARGE CAP" &&
+          currentCapCategory === "SMALL CAP";
 
         let newsReport = null;
-        if (passGate1) {
+        if (passGate1 && isLargeToSmallCap) {
           const exchangeItems = await fetchExchangeFeeds();
           newsReport = await checkStockMarketNews(
             { symbol: sym, name: sym, normName: normalizeText(sym) },
@@ -1148,14 +1179,16 @@ export default {
         return Response.json({
           symbol: sym,
           quote,
+          mcapLine: `Now MCap: ${currentMcapFormatted} [${currentCapCategory}] | Prev Top: ${prevTop.prevTopMcapFormatted} [${prevTop.prevTopCategory}]`,
           currentMarketCapCr: currentMcapCr,
           currentMarketCapFormatted,
           currentCapCategory,
           prevTopMarketCapCr: prevTop.prevTopMcapCr,
           prevTopMarketCapFormatted: prevTop.prevTopMcapFormatted,
           prevTopCapCategory: prevTop.prevTopCategory,
-          passedAllGates: passGate1,
-          newsReport: newsReport || "Skipped Gate 3 because neither Type 1 nor Type 2 matched",
+          isLargeToSmallCap,
+          passedAllGates: passGate1 && isLargeToSmallCap,
+          newsReport: newsReport || "Skipped Gate 3 because setup or Large Cap -> Small Cap rule did not match",
         });
       }
 
@@ -1164,7 +1197,8 @@ export default {
         const nextBatchNum = Math.floor(state.cursor / BATCH_SIZE) + 1;
         return Response.json({
           status: "ok",
-          mode: "STRICT_SEQUENTIAL_PRICE_DIFF_DUAL_SETUP_V18_TYPE1_FIXED",
+          mode: "STRICT_LARGE_TO_SMALL_CAP_ONLY_V21",
+          marketCapFilter: "ONLY Prev Top LARGE CAP (>= ₹85,000 Cr) -> Now SMALL CAP (< ₹28,000 Cr)",
           currentIST: istNow.toISOString().replace("T", " ").slice(0, 19),
           activeScanScheduleIST: "09:00 AM IST to 01:00 AM IST (16 Hours/Day — 960 mins)",
           pausedHoursIST: "01:00 AM IST to 09:00 AM IST (8 Hours — 0 KV writes)",
@@ -1175,7 +1209,8 @@ export default {
           duplicatesAllowedNow: isDuplicateAllowedWindowIst(istNow),
           rules: {
             type1: "ATH Drawdown <= -90.0% & CMP > ₹1",
-            type2: "IPO/Start -> CMP Price Diff >= -₹70 AND ATH Drawdown -50.0% to -90.0% & CMP > ₹20",
+            type2: "IPO/Start -> CMP Price Diff >= -₹70 AND ATH Drawdown -70.0% to -90.0% & CMP > ₹20",
+            marketCapTransition: "Prev Top LARGE CAP (>= ₹85,000 Cr) -> Now SMALL CAP (< ₹28,000 Cr)",
           },
           lastDailyResetDate: state.lastDailyResetDate || "Not yet today",
           totalUniqueAlertedInSession: state.alertedSessionSymbols.length,
@@ -1190,8 +1225,8 @@ export default {
       }
 
       return new Response(
-        `NSE Strict Sequential Dual-Setup Single-KV Scanner V18 (Type 1 Fixed) Active.\n` +
-        `Type 1: ATH Drawdown <= -90% (CMP > ₹1) | Type 2: IPO/Start -> CMP Price Diff >= -₹70 AND ATH Drawdown -50% to -90% (CMP > ₹20).\n` +
+        `NSE Strict Sequential Large-Cap to Small-Cap Scanner V21 Active.\n` +
+        `Filter: Type 1 (ATH <= -90%, CMP > ₹1) OR Type 2 (IPO/Start Diff >= -₹70 & ATH -70% to -90%, CMP > ₹20) + ONLY Prev Top LARGE CAP -> Now SMALL CAP.\n` +
         `Endpoints: /run | /reset | /hits | /stocks | /check?symbol=SAMMAANCAP | /status`,
         { status: 200, headers: { "Content-Type": "text/plain" } }
       );
