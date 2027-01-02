@@ -1,23 +1,23 @@
-const NSE_EQUITY_CSV_URL = new URL("/content/equities/EQUITY_L.csv", "https://nsearchives.nseindia.com").href;
-const BSE_XML_URL = new URL("/data/xml/announcements.xml", "https://www.bseindia.com").href;
-const NSE_RSS_URL = new URL("/content/RSS/Online_announcements.xml", "https://nsearchives.nseindia.com").href;
+const NSE_EQUITY_CSV_URL = new URL("/content/equities/EQUITY_L.csv", "https://nseindia.com").href;
+const BSE_XML_URL = new URL("/data/xml/announcements.xml", "https://bseindia.com").href;
+const NSE_RSS_URL = new URL("/content/RSS/Online_announcements.xml", "https://nseindia.com").href;
 
 // Strict Filter Rules
-// Setup 1 (First — Deep Crash): ATH Drawdown <= -90.0% & CMP > ₹1
+// Setup 1 (First — Deep Crash): ATH Drawdown ≤ -90.0% & CMP > ₹1
 const MIN_DRAWDOWN_PCT = -90.0;
 
 // Setup 2 (Second — IPO/Start Price vs Current Price Difference + ATH Drawdown -50% to -90% & CMP > ₹1)
-const MIN_START_TO_CMP_PRICE_DIFF = -70.0; // Current Price - Start Price >= -₹70
-const REBOUND_ATH_DRAWDOWN_MAX = -50.0;    // ATH Drawdown <= -50.0%
-const REBOUND_ATH_DRAWDOWN_MIN = -90.0;    // ATH Drawdown >= -90.0%
+const MIN_START_TO_CMP_PRICE_DIFF = -70.0; // Current Price - Start Price ≥ -₹70
+const REBOUND_ATH_DRAWDOWN_MAX = -50.0;    // ATH Drawdown ≤ -50.0%
+const REBOUND_ATH_DRAWDOWN_MIN = -90.0;    // ATH Drawdown ≥ -90.0%
 
 const MIN_CURRENT_PRICE = 1.0; // Gate 2: Current price strictly above ₹1 (CMP > ₹1)
 
-// Batch 30: Strict sequential order across ALL 2,473 NSE EQ stocks (Batch 1/83 -> Batch 83/83 -> Overall Match Summary -> Auto-Reset KV)
+// Batch 30: Strict sequential order across ALL 2,473 NSE EQ stocks (Batch 1/83 -> Batch 83/83 -> Auto-Reset KV)
 const BATCH_SIZE = 30;
 const MAX_MATCHES_PER_RUN = 30;
-const DEFAULT_ORIGIN = "https://bse-live-news-bot.karuppasamyvadivelsvbt1234.workers.dev";
-const STATE_KEY = "nse_strict_cycle_state_v19";
+const DEFAULT_ORIGIN = "https://workers.dev";
+const STATE_KEY = "nse_strict_cycle_state_v21";
 
 const MEM_STORE = new Map();
 
@@ -56,6 +56,13 @@ function getSessionResetDateStr(istNow) {
   const mins = getIstMinutes(istNow);
   const shifted = mins < 540 ? new Date(istNow.getTime() - 24 * 60 * 60 * 1000) : istNow;
   return shifted.toISOString().slice(0, 10).replace(/-/g, "");
+}
+
+function escapeHtml(str) {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
 }
 
 // Single-key state reader (KV-first with Memory/Cache fallback)
@@ -229,7 +236,7 @@ async function getNseEqMasterList(kv, todayStr, baseOrigin) {
       "User-Agent":
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
       Accept: "text/csv,text/plain,*/*",
-      Referer: "https://www.nseindia.com/",
+      Referer: "https://nseindia.com",
     },
   });
   if (resp.ok) {
@@ -261,7 +268,7 @@ async function getNseEqMasterList(kv, todayStr, baseOrigin) {
 
 async function fetchCurrentMarketCapCrores(symbol, currentPrice) {
   try {
-    const screenerUrl = `https://www.screener.in/company/${encodeURIComponent(symbol)}/`;
+    const screenerUrl = `https://screener.in{encodeURIComponent(symbol)}/`;
     const resp = await fetch(screenerUrl, {
       headers: {
         "User-Agent":
@@ -282,7 +289,7 @@ async function fetchCurrentMarketCapCrores(symbol, currentPrice) {
   } catch (e) {}
 
   try {
-    const homeResp = await fetch("https://www.nseindia.com/", {
+    const homeResp = await fetch("https://nseindia.com", {
       headers: {
         "User-Agent":
           "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -296,14 +303,14 @@ async function fetchCurrentMarketCapCrores(symbol, currentPrice) {
       .filter(Boolean)
       .join("; ");
 
-    if (cookieHeader) {
-      const nseUrl = `https://www.nseindia.com/api/quote-equity?symbol=${encodeURIComponent(symbol)}`;
+        if (cookieHeader) {
+      const nseUrl = `https://nseindia.com{encodeURIComponent(symbol)}`;
       const resp = await fetch(nseUrl, {
         headers: {
           "User-Agent":
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
           Accept: "application/json,text/plain,*/*",
-          Referer: `https://www.nseindia.com/get-quotes/equity?symbol=${encodeURIComponent(symbol)}`,
+          Referer: `https://nseindia.com{encodeURIComponent(symbol)}`,
           Cookie: cookieHeader,
         },
       });
@@ -322,10 +329,10 @@ async function fetchCurrentMarketCapCrores(symbol, currentPrice) {
 }
 
 // Evaluates both:
-// 1) First Setup: ATH Drawdown <= -90.0%
-// 2) Second Setup: IPO/Starting Price vs Current Price Rupee Difference (CMP - Start >= -₹70) AND ATH Drawdown between -50% and -90%
+// 1) First Setup: ATH Drawdown ≤ -90.0%
+// 2) Second Setup: IPO/Starting Price vs Current Price Rupee Difference (CMP - Start ≥ -₹70) AND ATH Drawdown between -50% and -90%
 async function fetchStockDrawdown(symbol, hostIdx = 0) {
-  const host = hostIdx % 2 === 0 ? "query1.finance.yahoo.com" : "query2.finance.yahoo.com";
+  const host = hostIdx % 2 === 0 ? "https://yahoo.com" : "https://yahoo.com";
   const url = `https://${host}/v8/finance/chart/${encodeURIComponent(symbol)}.NS?range=max&interval=1mo`;
   try {
     const resp = await fetch(url, {
@@ -386,10 +393,10 @@ async function fetchStockDrawdown(symbol, hostIdx = 0) {
       startToCmpPriceDiff = Number((currentPrice - startPrice).toFixed(2));
     }
 
-    // Check Setup 1 (First): ATH Drawdown <= -90%
+    // Check Setup 1 (First): ATH Drawdown ≤ -90%
     const matchType1DeepCrash = drawdownPct <= MIN_DRAWDOWN_PCT;
 
-    // Check Setup 2 (Second): IPO/Start -> CMP Price Diff >= -₹70 AND ATH Drawdown between -50% and -90%
+    // Check Setup 2 (Second): IPO/Start -> CMP Price Diff ≥ -₹70 AND ATH Drawdown between -50% and -90%
     const matchType2StartPriceDiffAndMidDrop =
       startToCmpPriceDiff !== null &&
       startToCmpPriceDiff >= MIN_START_TO_CMP_PRICE_DIFF &&
@@ -398,11 +405,11 @@ async function fetchStockDrawdown(symbol, hostIdx = 0) {
 
     let matchTypeLabel = null;
     if (matchType1DeepCrash && matchType2StartPriceDiffAndMidDrop) {
-      matchTypeLabel = "TYPE 1 (ATH <= -90% & CMP > ₹1) & TYPE 2 (IPO/Start Diff >= -₹70 & ATH -50% to -90%)";
+      matchTypeLabel = "TYPE 1 (ATH ≤ -90% & CMP > ₹1) & TYPE 2 (IPO/Start Diff ≥ -₹70 & ATH -50% to -90%)";
     } else if (matchType1DeepCrash) {
-      matchTypeLabel = "TYPE 1: ATH Drawdown <= -90% & CMP > ₹1";
+      matchTypeLabel = "TYPE 1: ATH Drawdown ≤ -90% & CMP > ₹1";
     } else if (matchType2StartPriceDiffAndMidDrop) {
-      matchTypeLabel = "TYPE 2: IPO/Start → CMP Price Diff >= -₹70 & ATH Drop -50% to -90%";
+      matchTypeLabel = "TYPE 2: IPO/Start → CMP Price Diff ≥ -₹70 & ATH Drop -50% to -90%";
     }
 
     return {
@@ -516,8 +523,8 @@ async function fetchXmlFeed(url, sourceLabel, referer) {
 
 async function fetchExchangeFeeds() {
   const [bseItems, nseItems] = await Promise.all([
-    fetchXmlFeed(BSE_XML_URL, "BSE", "https://www.bseindia.com/"),
-    fetchXmlFeed(NSE_RSS_URL, "NSE", "https://www.nseindia.com/"),
+    fetchXmlFeed(BSE_XML_URL, "BSE", "https://bseindia.com"),
+    fetchXmlFeed(NSE_RSS_URL, "NSE", "https://nseindia.com"),
   ]);
   return [...bseItems, ...nseItems];
 }
@@ -547,7 +554,8 @@ async function checkStockMarketNews(stock, exchangeItems, allowGnewsFetch = true
 
   if (allowGnewsFetch) {
     const gnewsQuery = encodeURIComponent(`("${stock.name}" OR "${stock.symbol}") share price news when:2d`);
-    const gnewsUrl = `https://news.google.com/rss/search?q=${gnewsQuery}&hl=en-IN&gl=IN&ceid=IN:en`;
+    const gnewsUrl = `https://google.com{gnewsQuery}&hl=en-IN&gl=IN&ceid=IN:en`;
+
     const gnewsItems = await fetchXmlFeed(gnewsUrl, "MARKET-NEWS", null);
 
     const seenTitles = new Set(matchedNews.map((n) => normalizeText(n.title).slice(0, 40)));
@@ -591,7 +599,8 @@ async function checkStockMarketNews(stock, exchangeItems, allowGnewsFetch = true
 
 async function sendTelegramDigestChunks(token, chatIds, headerText, blocks, footerText = "") {
   let sentCount = 0;
-  const tgUrl = new URL(`/bot${token}/sendMessage`, "https://api.telegram.org").href;
+  let lastError = null;
+  const tgUrl = new URL(`/bot${token}/sendMessage`, "https://telegram.org").href;
 
   const messages = [];
   let currentMsg = headerText;
@@ -627,51 +636,17 @@ async function sendTelegramDigestChunks(token, chatIds, headerText, blocks, foot
             disable_web_page_preview: true,
           }),
         });
-        if (resp.ok) sentCount++;
-      } catch (e) {}
+        if (resp.ok) {
+          sentCount++;
+        } else {
+          lastError = await resp.text();
+        }
+      } catch (e) {
+        lastError = e?.message || String(e);
+      }
     }
   }
-  return sentCount;
-}
-
-async function sendOverallCycleMatchesToTelegram(token, chatIds, cycleNum, totalBatches, totalStocks, allCycleHits, timeStrIST, nextCycle) {
-  if (!token || chatIds.length === 0) return 0;
-
-  const uniqueMap = new Map();
-  for (const h of allCycleHits) {
-    uniqueMap.set(h.symbol, h);
-  }
-  const sortedHits = Array.from(uniqueMap.values()).sort((a, b) => a.drawdownPct - b.drawdownPct);
-
-  const summaryHeader =
-    `🏁 <b>CYCLE #${cycleNum} COMPLETE (${totalBatches}/${totalBatches} Batches | ${totalStocks} Stocks Scanned)</b>\n` +
-    `📋 <b>OVERALL MATCHED STOCKS IN THIS CYCLE: ${sortedHits.length}</b> (${timeStrIST} IST)\n` +
-    `Rules: (1) ATH &lt;= -90% OR (2) IPO/Start → CMP Price Diff &gt;= -₹70 &amp; ATH -50% to -90% | CMP &gt; ₹1`;
-
-  const summaryBlocks =
-    sortedHits.length > 0
-      ? sortedHits.map((h, idx) => {
-          const newsBadge =
-            h.headlines && h.headlines.length > 0
-              ? `${h.headlines[0].sentiment} (${h.headlines[0].source})`
-              : "⚪ NO NEWS";
-          const startLine =
-            h.startPrice !== null && h.startToCmpPriceDiff !== null
-              ? ` | IPO/Start${h.startYear ? ` (${h.startYear})` : ""}: ₹${h.startPrice} → ₹${h.currentPrice} (<b>${formatRupeeDiff(h.startToCmpPriceDiff)} diff</b>)`
-              : "";
-          return (
-            `<b>${idx + 1}. ${h.name}</b> (<code>${h.symbol}</code>) — <b>${h.drawdownPct}%</b> [Batch ${h.batchNumber}]\n` +
-            `🏷 <b>${h.matchTypeLabel}</b>\n` +
-            `💰 CMP: <b>₹${h.currentPrice}</b> | ATH: ₹${h.allTimeHigh}${startLine} | 🏦 MCap: ${h.currentMarketCapFormatted} [<b>${h.currentCapCategory}</b>] | ${newsBadge}`
-          );
-        })
-      : ["⚪ No stocks matched Type 1 or Type 2 rules in this cycle."];
-
-  const summaryFooter =
-    `🔄 <b>CYCLE KV AUTO-RESET COMPLETE!</b>\n` +
-    `Starting fresh <b>Cycle #${nextCycle} — Batch 1/${totalBatches}</b> (Stocks 0–${BATCH_SIZE - 1}) on next run.`;
-
-  return await sendTelegramDigestChunks(token, chatIds, summaryHeader, summaryBlocks, summaryFooter);
+  return { sentCount, lastError };
 }
 
 // Single-Key State Storage (1 KV read + 1 KV write per run)
@@ -808,7 +783,7 @@ async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN
     const q = quotes[i];
     if (!q) continue;
 
-    // Gate 1: Must pass Setup 1 (ATH <= -90%) OR Setup 2 (IPO/Start -> CMP Price Diff >= -₹70 & ATH Drawdown -50% to -90%)
+    // Gate 1: Must pass Setup 1 (ATH ≤ -90%) OR Setup 2 (IPO/Start -> CMP Price Diff ≥ -₹70 & ATH Drawdown -50% to -90%)
     if (!q.matchType1DeepCrash && !q.matchType2StartPriceDiffAndMidDrop) {
       gate1FailedBothTypes++;
       continue;
@@ -832,7 +807,8 @@ async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN
   }
 
   const newHits = [];
-  let newAlertsSent = 0;
+  let telegramMessagesDelivered = 0;
+  let telegramLastError = null;
   const { token, chatIds } = getTelegramConfig(env);
 
   if (passedGate1And2.length > 0) {
@@ -895,7 +871,7 @@ async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN
 
       const topHeadline =
         newsReport.headlines.length > 0
-          ? `${newsReport.headlines[0].sentiment} (${newsReport.headlines[0].source}): ${newsReport.headlines[0].title}${
+          ? `${newsReport.headlines[0].sentiment} (${escapeHtml(newsReport.headlines[0].source)}): ${escapeHtml(newsReport.headlines[0].title)}${
               newsReport.headlines[0].link ? ` (<a href="${newsReport.headlines[0].link}">Link</a>)` : ""
             }`
           : "⚪ NO NEWS (Past 48h)";
@@ -906,8 +882,8 @@ async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN
           : "";
 
       telegramBlocks.push(
-        `<b>#${hitNumber}. ${stock.name}</b> (<code>${stock.symbol}</code>) — <b>${quote.drawdownPct}%</b>\n` +
-          `🏷 <b>${quote.matchTypeLabel}</b>\n` +
+        `<b>#${hitNumber}. ${escapeHtml(stock.name)}</b> (<code>${escapeHtml(stock.symbol)}</code>) — <b>${quote.drawdownPct}%</b>\n` +
+          `🏷 <b>${escapeHtml(quote.matchTypeLabel)}</b>\n` +
           `💰 CMP: <b>₹${quote.currentPrice}</b> | ATH: ₹${quote.allTimeHigh} (<b>${quote.drawdownPct}%</b>)\n` +
           startDiffText +
           `🏦 Now MCap: ${currentMcapFormatted} [<b>${currentCapCategory}</b>] | Prev Top: ${prevTop.prevTopMcapFormatted} [<b>${prevTop.prevTopCategory}</b>]\n` +
@@ -923,28 +899,19 @@ async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN
       const header =
         `🚨 <b>CYCLE #${currentCycle} | NSE BATCH ${currentBatchNum}/${totalBatches} COMPLETE (${telegramBlocks.length} Matched | ${timeStrIST} IST)</b>\n` +
         `Scanned Stocks: ${startIdx}–${endIdx - 1} | ${dupModeLabel}${resetNote}`;
-      const footer = `✅ <b>Batch ${currentBatchNum}/${totalBatches} Complete</b> — Next: <b>Batch ${nextBatchNum}/${totalBatches}</b> (${nextCursor}–${Math.min(nextCursor + BATCH_SIZE - 1, totalStocks - 1)})`;
-      await sendTelegramDigestChunks(token, chatIds, header, telegramBlocks, footer);
-      newAlertsSent = telegramBlocks.length;
+      const footer = isCycleEnd
+        ? `🔄 <b>Batch ${currentBatchNum}/${totalBatches} Complete (Cycle #${currentCycle} Finished)</b> — Next: <b>Cycle #${nextCycle} Batch 1/${totalBatches}</b> (0–${BATCH_SIZE - 1})`
+        : `✅ <b>Batch ${currentBatchNum}/${totalBatches} Complete</b> — Next: <b>Batch ${nextBatchNum}/${totalBatches}</b> (${nextCursor}–${Math.min(nextCursor + BATCH_SIZE - 1, totalStocks - 1)})`;
+      const tgResult = await sendTelegramDigestChunks(token, chatIds, header, telegramBlocks, footer);
+      telegramMessagesDelivered = tgResult.sentCount;
+      telegramLastError = tgResult.lastError;
     }
   }
 
-  let overallSummarySent = false;
   let kvSaved = false;
   const updatedAlertedList = Array.from(alertedSet);
 
   if (isCycleEnd) {
-    await sendOverallCycleMatchesToTelegram(
-      token,
-      chatIds,
-      currentCycle,
-      totalBatches,
-      totalStocks,
-      existingHits,
-      timeStrIST,
-      nextCycle
-    );
-    overallSummarySent = true;
     kvSaved = await saveCycleState(
       {
         cursor: 0,
@@ -976,7 +943,7 @@ async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN
 
   return {
     status: "executed",
-    mode: "STRICT_SEQUENTIAL_PRICE_DIFF_DUAL_SETUP_V19",
+    mode: "STRICT_SEQUENTIAL_PRICE_DIFF_DUAL_SETUP_V21",
     dateIST: todayStr,
     timeIST: timeStrIST,
     activeScheduleWindowIST: "09:00 AM IST to 01:00 AM IST (16 Hours/Day)",
@@ -989,7 +956,6 @@ async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN
     cycleNumber: currentCycle,
     completedBatch: `${currentBatchNum} of ${totalBatches}`,
     cycleCompletedAndAutoReset: isCycleEnd,
-    overallMatchesSummarySentToTelegram: overallSummarySent,
     kvWriteSucceeded: kvSaved,
     nextCycleNumber: nextCycle,
     nextBatch: `${nextBatchNum} of ${totalBatches}`,
@@ -1002,7 +968,9 @@ async function runStrictOrderConditionalDupScan(env, baseOrigin = DEFAULT_ORIGIN
     gate1FailedBothTypes,
     gate2FailedBelowOrEqual1,
     passedGate1And2Count: passedGate1And2.length,
-    newStocksSentToTelegramNow: newAlertsSent,
+    matchedStocksInBatch: newHits.length,
+    telegramMessagesDelivered,
+    telegramLastError,
     totalHitsInThisCycle: existingHits.length,
     newHitsInThisBatch: newHits,
   };
@@ -1144,7 +1112,7 @@ export default {
         const nextBatchNum = Math.floor(state.cursor / BATCH_SIZE) + 1;
         return Response.json({
           status: "ok",
-          mode: "STRICT_SEQUENTIAL_PRICE_DIFF_DUAL_SETUP_V19",
+          mode: "STRICT_SEQUENTIAL_PRICE_DIFF_DUAL_SETUP_V21",
           currentIST: istNow.toISOString().replace("T", " ").slice(0, 19),
           activeScanScheduleIST: "09:00 AM IST to 01:00 AM IST (16 Hours/Day — 960 mins)",
           pausedHoursIST: "01:00 AM IST to 09:00 AM IST (8 Hours — 0 KV writes)",
@@ -1154,8 +1122,8 @@ export default {
           duplicateBlockedWindowIST: "09:00–09:14 AM IST & 03:26 PM–01:00 AM IST",
           duplicatesAllowedNow: isDuplicateAllowedWindowIst(istNow),
           rules: {
-            type1: "ATH Drawdown <= -90.0% & CMP > ₹1",
-            type2: "IPO/Start -> CMP Price Diff >= -₹70 AND ATH Drawdown -50.0% to -90.0% & CMP > ₹1",
+            type1: "ATH Drawdown ≤ -90.0% & CMP > ₹1",
+            type2: "IPO/Start -> CMP Price Diff ≥ -₹70 AND ATH Drawdown -50.0% to -90.0% & CMP > ₹1",
           },
           lastDailyResetDate: state.lastDailyResetDate || "Not yet today",
           totalUniqueAlertedInSession: state.alertedSessionSymbols.length,
@@ -1170,8 +1138,8 @@ export default {
       }
 
       return new Response(
-        `NSE Strict Sequential Dual-Setup Single-KV Scanner V19 Active.\n` +
-        `Type 1: ATH Drawdown <= -90% & CMP > ₹1 | Type 2: IPO/Start -> CMP Price Diff >= -₹70 AND ATH Drawdown -50% to -90% & CMP > ₹1.\n` +
+        `NSE Strict Sequential Dual-Setup Single-KV Scanner V21 Active.\n` +
+        `Type 1: ATH Drawdown ≤ -90% & CMP > ₹1 | Type 2: IPO/Start -> CMP Price Diff ≥ -₹70 AND ATH Drawdown -50% to -90% & CMP > ₹1.\n` +
         `Endpoints: /run | /reset | /hits | /stocks | /check?symbol=SAMMAANCAP | /status`,
         { status: 200, headers: { "Content-Type": "text/plain" } }
       );
